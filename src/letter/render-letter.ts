@@ -126,6 +126,8 @@ export async function verifyLetterPages(browser: Browser, paths: readonly string
 }
 
 export interface LetterFileResult extends RenderedLetter {
+  /** The text exactly as read for this layout (the editable draft), and its file name. */
+  source: { name: string; text: string };
   paths: string[];
   removed: string[];
   verification?: PageVerification[];
@@ -183,7 +185,7 @@ export async function renderLetterFile(
     const removed = await stalePages(outPath, paths);
     for (const p of removed) await rm(p);
     const verification = options.verify === false ? undefined : await verifyLetterPages(browser, paths, rendered);
-    return { ...rendered, paths, removed, verification };
+    return { ...rendered, source: { name: basename(inputPath), text }, paths, removed, verification };
   } finally {
     if (!options.browser) await browser.close();
   }

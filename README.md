@@ -35,6 +35,24 @@ or the line above. See
 [docs/letter-layout.md](docs/letter-layout.md) for the rules, options and
 diagnostics.
 
+## Print-ready PDF
+
+Add `--pdf` to write one PDF with every page next to the SVG pages:
+
+```sh
+# a short note -> output/letters/note.svg and output/letters/note.pdf
+npm run letter -- note.txt --pdf
+# a multi-page letter with a chosen Natural seed, PDF to a path of your choice
+npm run letter -- specimen.txt --seed 7 --pdf-out output/letters/specimen-seed7.pdf
+```
+
+Each PDF page is a static, lossless 300 dpi image of the matching SVG page at
+its full physical size (2550 × 3300 px on a 612 × 792pt US Letter page). The
+PDF embeds no font and has no text layer, so its text cannot be selected or
+edited. To revise a letter, edit the text file and export again with the same
+options and seed. Print at Actual Size (100%) with no scaling. See
+[docs/letter-layout.md](docs/letter-layout.md#print-ready-pdf).
+
 ## Olicana Rough OpenType specimen
 
 A one-page US Letter specimen comparing Olicana Rough's OpenType features

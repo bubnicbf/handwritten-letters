@@ -7,7 +7,8 @@ page breaks are decided by the glyphs that are actually drawn.
 
 Words can vary slightly in position, size, spacing and angle with the seeded
 **Natural** preset, or laid out with zero variation (see [Handwriting variation](#handwriting-variation)).
-Out of scope here: editing UI and PDF export.
+The same pages can be exported as one print-ready PDF of 300 dpi page images
+(see [Print-ready PDF](#print-ready-pdf)). Out of scope here: an editing UI.
 
 ## Command
 
@@ -406,6 +407,131 @@ variation and with seeds 1, 2, 3 (`specimen.txt`, 2 pages) and seeds 1 and 7
 **Paper check: pending.** Pages have not yet been printed and compared on
 paper at 100% scale.
 
+## Print-ready PDF
+
+`--pdf` writes one PDF with every page, next to the SVG pages: `<out>.pdf`,
+so `output/letters/<name>.pdf` by default. `--pdf-out <file.pdf>` writes it
+somewhere else and implies `--pdf`. The SVG pages are still written as
+before, and the PDF holds exactly those pages.
+
+### Exporting
+
+```sh
+# A short note: output/letters/note.svg and output/letters/note.pdf
+npm run letter -- note.txt --pdf
+
+# A multi-page letter: specimen-p01.svg, -p02.svg, … and specimen.pdf
+npm run letter -- specimen.txt --pdf
+
+# Reuse a Natural seed: the PDF has the same line and page breaks as the SVGs from that seed
+npm run letter -- specimen.txt --seed 7 --pdf-out output/letters/specimen-seed7.pdf
+
+# Zero variation
+npm run letter -- specimen.txt --preset zero --pdf
+```
+
+To reproduce an earlier PDF, use the same text file, options and seed. The
+command prints the seed and a "Reproduce with:" line. The PDF also records
+them in its keywords: `variation=natural`, `seed=7`, the SHA-256 of the
+source text and of the resolved settings, the page count and `dpi=300`. The
+PDF's title and subject name the source file.
+
+On success the command prints the PDF path and what it holds, for example:
+
+```
+Wrote PDF: output/letters/specimen.pdf
+  3 pages, each 612×792pt with one 2550×3300 px image (300 dpi, lossless) at full page size; no fonts embedded, no text layer. Print at Actual Size (100%).
+```
+
+### What is in the PDF
+
+- **One image per page, in page order.** Each page box is the letter's page
+  size in points (612 × 792pt for US Letter, or the configured
+  `--page-width`/`--page-height`). The page's only content is one image,
+  drawn once at the origin at the full page size (`612 0 0 792 0 0 cm /Im Do`).
+  There are no extra margins, no print scaling and no aspect-ratio change.
+- **300 dpi from the page's real size.** The raster is round(points × 300 / 72)
+  in each direction: 2550 × 3300 px for US Letter. Chromium renders the
+  SVG at 3.125 device pixels per CSS pixel, and the capture is the whole page,
+  margins included. The pixels go into the PDF unchanged (Flate, 8-bit RGB),
+  with no JPEG step and no second resampling.
+- **No font and no text.** The PDF has no font objects, no font programs and
+  no text operators, so there is no hidden or invisible text layer. The
+  exported handwriting is a picture of the letter. **The text file is the
+  draft: revise it there and export again.**
+- **Guides.** With `--guides`, the dashed content box is drawn in the SVG, so
+  it is in the PDF too. Leave `--guides` off for a PDF to print.
+
+### Licence: why the PDF is image-only
+
+G-Type's desktop licence (https://g-type.com/licensing/eula) treats these
+uses differently:
+- **Section 4.3** allows converting the fonts into bitmaps or graphic files
+  (PNG, for example) and using them in PDFs and other documents for Personal or
+  Business Use. That is what this export produces.
+- **Section 4.1** has separate conditions for embedding the font software in a
+  PDF: subsetting, documents locked against editing, and limits on sharing and
+  commercial products.
+- **Section 5.3** forbids distributing documents with embedded fonts in a form
+  that lets recipients edit them or extract the font.
+
+The project therefore keeps Olicana Rough local, out of the repository and out
+of every output. Vector PDFs or PDFs with selectable text would embed the font
+(or a subset of it) and need their own review against Section 4.1. They are
+left for a future change.
+
+### Checks and failure handling
+
+The PDF is written only after every page has rendered and passed, and after
+the assembled PDF has passed its own inspection:
+
+1. **One snapshot per export.** The command reads the text file once. The PDF
+   is then made from a frozen snapshot of that text's hash, the resolved
+   settings (seed included) and the SVG page documents just written. It never
+   reads the text file, settings or SVG files again. Editing the text file
+   during an export therefore cannot produce a PDF that mixes drafts or
+   settings.
+2. **SVG check.** Unless `--no-verify` is given, the written SVG pages are
+   checked in Chromium as before. If that finds a problem, no PDF is written.
+3. **Per-page render check.** Each page is opened in Chromium from the
+   snapshot. After the installed face has loaded, DevTools must confirm that
+   every word was drawn with Olicana Rough. The page must render at its exact
+   size and hold the layout's number of text runs. The 300 dpi capture must
+   have the expected pixel size, and its ink must stay inside the margins.
+   These checks run even with `--no-verify`.
+4. **PDF check.** The assembled bytes are inspected:
+   - the page count,
+   - each page box,
+   - exactly one lossless image of the expected size per page, drawn at the
+     origin at full size,
+   - no fonts, no text operators and no other page resources.
+5. **Safe write.** The PDF is written to a temporary file in the destination
+   folder and then renamed over the destination. If anything fails (a missing
+   or substituted font, a page check, the PDF check, or the write itself), the
+   command reports the cause and exits with code 2. Nothing partial is left
+   behind, and an existing PDF at the destination is left unchanged.
+
+### Printing
+
+Open the PDF and print at **Actual Size** / **100%** with scaling off:
+- in Preview, Scale 100%;
+- in Acrobat, choose "Actual size";
+- elsewhere, choose Actual Size or 100% and turn off any fit-to-page or
+  shrink option.
+
+The page size is US Letter, or the size you set. Printers that cannot print
+to the edge clip a little of the paper border. The 0.85in margins keep all
+handwriting well inside it.
+
+### Checking a PDF by hand
+
+`pdfinfo`, `pdfimages -list` and `pdffonts` (poppler) show the page size,
+the single 300 ppi image per page and that no fonts are embedded. `pdftotext`
+returns no text. `pdftocairo -r 300 -png letter.pdf page` renders each page
+back to 2550 × 3300 px, identical to the SVG preview at 300 dpi.
+`pdftoppm` smooths images while rendering, so its output differs slightly at
+glyph edges even though the stored pixels are the same.
+
 ## Font fallback diagnostics
 
 The installed face must draw every character; Chromium is never allowed to
@@ -473,6 +599,27 @@ npm run typecheck
   - a word and a line keeping their variation when moved,
   - a wrap changed by variation, text order, the bottom margin and closings
     kept together.
+- `tests/unit/letter-pdf.test.ts`:
+  - the 300 dpi raster size from the page size (US Letter, Legal, A4),
+  - one 2550 × 3300 image per 612 × 792pt page, at the origin at full size,
+    stored losslessly,
+  - page order with a distinct image per page,
+  - detection of fonts, a hidden text layer, extra images and a scaled image,
+  - the frozen export snapshot and the seed and source recorded in the PDF,
+  - atomic writing: a failed write or rename leaves an existing PDF and no
+    temporary file.
+- `tests/browser/letter-pdf.test.ts` (a stand-in face, no Olicana needed):
+  - a one-page note and multi-page letters (Natural seed 5 and zero
+    variation), each PDF page equal pixel for pixel to its SVG preview page
+    rendered at 300 dpi and different from every other page,
+  - a reproducible seed,
+  - a custom page size,
+  - a missing face and a fallback glyph refused with an existing PDF left
+    unchanged,
+  - an unwritable destination.
+- `tests/browser/letter-pdf-olicana.test.ts` (needs Olicana Rough): a short
+  note and a multi-page letter, with every word drawn in Olicana Rough and
+  each page matching its preview.
 - `tests/unit/letter-reproducibility.test.ts`:
   - word geometry, line breaks and page breaks reproduced across separate runs;
     different seeds change them; the seed format and the default seed,
