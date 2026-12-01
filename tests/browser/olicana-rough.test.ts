@@ -77,7 +77,8 @@ describe("Olicana Rough in Chromium", () => {
       assert.equal(s.box.width, first!.box.width, `${s.caseId} width`);
       assert.equal(s.box.height, first!.box.height, `${s.caseId} height`);
     }
-    assert.equal(first!.style.transform, "none");
+    // Zero drift/rotation/jitter computes to the identity matrix (or "none").
+    assert.match(first!.style.transform!, /^(none|matrix\(1, 0, 0, 1, 0, 0\))$/);
     const [off, on] = layout.samples.filter((s) => SWASH_CASES.some((c) => c.id === s.caseId));
     assert.deepEqual(off!.lines, on!.lines);
     for (const p of SHARED_STYLE_PROPS) assert.equal(off!.style[p], on!.style[p], `swash ${p}`);
