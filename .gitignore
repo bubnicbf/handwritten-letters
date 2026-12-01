@@ -1,0 +1,4 @@
+node_modules/
+# Generated specimens and previews. Regenerate with `npm run specimen`.
+output/
+.DS_Store
