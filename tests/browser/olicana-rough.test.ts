@@ -53,8 +53,10 @@ describe("Olicana Rough in Chromium", () => {
     for (const r of report) {
       assert.ok(r.fonts.length > 0, `${r.caseId} line ${r.line} has no fonts`);
       for (const f of r.fonts) {
-        assert.equal(f.familyName, OLICANA_ROUGH.fullName, `${r.caseId} line ${r.line}`);
-        if (f.postScriptName) assert.equal(f.postScriptName, OLICANA_ROUGH.postScriptName);
+        // Chromium reports the family ("Olicana") plus the face's PostScript
+        // name; the PostScript name is what pins down the Rough face.
+        assert.equal(f.postScriptName, OLICANA_ROUGH.postScriptName, `${r.caseId} line ${r.line}`);
+        assert.match(f.familyName, /^Olicana\b/, `${r.caseId} line ${r.line}`);
         assert.equal(f.isCustomFont, false, "must be the installed face, not a web font");
       }
       const glyphs = r.fonts.reduce((n, f) => n + f.glyphCount, 0);

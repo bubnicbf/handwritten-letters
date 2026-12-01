@@ -14,6 +14,8 @@ export interface SampleLayout {
   lines: string[];
   overflowX: number;
   overflowY: number;
+  /** Whether the sample box hides content that overflows it (overflow not visible). */
+  clipsOverflow: boolean;
   /** Computed styles that must match between comparison rows. */
   style: Record<string, string>;
 }
@@ -72,6 +74,7 @@ export async function measureLayout(page: Page): Promise<PageLayout> {
         lines: [...el.querySelectorAll(".line")].map((l) => l.textContent ?? ""),
         overflowX: el.scrollWidth - el.clientWidth,
         overflowY: el.scrollHeight - el.clientHeight,
+        clipsOverflow: s.overflowX !== "visible" || s.overflowY !== "visible",
         style,
       };
     });
@@ -104,8 +107,13 @@ export function layoutProblems(layout: PageLayout, minRowGapPx = 0): string[] {
     b.x >= c.x - 0.5 && b.y >= c.y - 0.5 && b.x + b.width <= c.x + c.width + 0.5 && b.y + b.height <= c.y + c.height + 0.5;
   for (const s of layout.samples) {
     if (!inside(s.box)) problems.push(`${s.caseId}: sample extends outside the printable area.`);
-    if (s.overflowX > 0) problems.push(`${s.caseId}: text is clipped horizontally by ${s.overflowX}px.`);
-    if (s.overflowY > 0) problems.push(`${s.caseId}: text is clipped vertically by ${s.overflowY}px.`);
+    // Script ascenders and descenders legitimately extend past the line boxes.
+    // That is only clipping when the box hides overflow; otherwise the ink
+    // check (edges, collisions) decides whether the marks fit.
+    if (s.overflowX > 0 && (s.clipsOverflow || s.box.x + s.box.width + s.overflowX > layout.content.x + layout.content.width + 0.5)) {
+      problems.push(`${s.caseId}: text runs ${s.overflowX}px past its column.`);
+    }
+    if (s.overflowY > 0 && s.clipsOverflow) problems.push(`${s.caseId}: text is clipped vertically by ${s.overflowY}px.`);
   }
   for (const b of layout.blocks) {
     if (!inside(b.box)) problems.push(`${b.name}: extends outside the printable area.`);

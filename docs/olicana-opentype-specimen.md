@@ -41,6 +41,8 @@ clipping on ordinary printers.
    so Chromium uses the installed copy. No font file is read, copied or bundled.
 2. `src/render/font-check.ts` asks Chromium which platform fonts drew every
    specimen line (`CSS.getPlatformFontsForNode` over the DevTools protocol).
+   On macOS Chromium reports family `Olicana` with PostScript name
+   `Olicana-Rough`; the check accepts the full name or the PostScript name.
    If the `local()` lookup failed, or any glyph came from another font, the
    generator stops with `FontUnavailableError` (exit code 2) instead of
    producing a specimen in a fallback font.
