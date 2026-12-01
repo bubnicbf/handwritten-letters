@@ -104,7 +104,7 @@ test checks four things:
 ```xml
 <svg … width="612pt" height="792pt" viewBox="0 0 612 792" data-page="1" data-pages="2">
   <g class="line" data-paragraph="3" data-source-line="7" data-continuation="true">
-    <text class="word" x="61.2" y="301.2" data-column="1">Merry<tspan class="ctx" aria-hidden="true"> C</tspan></text>
+    <text class="word" x="61.2" y="301.2" data-column="1">Merry <tspan class="ctx" aria-hidden="true">C</tspan></text>
 ```
 
 - Each word, with its punctuation, is one `<text class="word">` element.
@@ -121,19 +121,24 @@ Some of Olicana Rough's contextual alternates depend on what follows a letter;
 the y of “Merry” changes when a space and another letter follow it. A word
 drawn alone would lose that form. A preceding space had no effect.
 
-So each word is shaped with a hidden context: the following space and the next
-word's first character, in a transparent `tspan` inside the same `<text>`
-element (Chromium shapes across the `tspan` boundary). The same run is used
-for measurement and drawing:
+So each word is shaped with a context: the following space and the next
+word's first character, inside the same `<text>` element. The space stays in
+the word's own text, which draws nothing, and only the next character sits in
+a transparent `tspan`. The boundary has to come after the space. In a
+point-scaled SVG, Chromium breaks shaping at a `tspan` boundary placed just
+before the space. That changed the y of “Merry” and shifted the next word by
+about 2pt. With the boundary after the space, words match running text
+exactly. The same run is used for measurement and drawing:
 
 - the word's **advance** ends where the context space starts,
 - the **gap** is the advance of that context space,
 - the next word is placed at `x + advance + gap`, so the gap is counted once.
 
 The last word on a line has no context, as at the end of running text.
-Measured in Chromium at 48px, “Merry Christmas, William!” laid out word by word
-drew 0 pixels differently from the same line set as one text element.
-Without the context, 262 pixels differed.
+Measured in Chromium on a 612pt page at 34pt, laying out “Merry Christmas,
+William!”, “Your friend, Santa Claus” and two other lines word by word drew 0
+pixels differently from the same lines set as single text elements. With the
+`tspan` boundary before the space, up to 2,793 pixels differed.
 
 ## Measurement and wrapping
 

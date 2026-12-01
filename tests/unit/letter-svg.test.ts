@@ -5,7 +5,7 @@ import { wrapLetter } from "../../src/letter/layout.js";
 import { paginate } from "../../src/letter/paginate.js";
 import { pagePaths } from "../../src/letter/render-letter.js";
 import { DEFAULT_LETTER_SETTINGS, contentBox, parseLength, resolveLetterSettings } from "../../src/letter/settings.js";
-import { escapeXml, letterCss, renderPageSvg } from "../../src/letter/svg.js";
+import { escapeXml, letterCss, renderPageSvg, wordElement } from "../../src/letter/svg.js";
 import { parseLetterText } from "../../src/letter/text.js";
 import { FakeMeasurer } from "../helpers/fake-measurer.js";
 
@@ -17,9 +17,12 @@ function wordElements(svg: string): { visible: string; context: string | null; r
   return [...svg.matchAll(/<text class="word"[^>]*>([\s\S]*?)<\/text>/g)].map((m) => {
     const raw = m[1]!;
     const ctx = /<tspan class="ctx" aria-hidden="true">([\s\S]*?)<\/tspan>$/.exec(raw);
-    const visible = ctx ? raw.slice(0, ctx.index) : raw;
+    // With context, the word's own text node ends with the context space; only the next character is hidden.
+    const own = ctx ? raw.slice(0, ctx.index) : raw;
+    if (ctx) assert.match(own, / $/, "the context space stays in the word's text node");
+    const visible = ctx ? own.slice(0, -1) : own;
     assert.doesNotMatch(visible, /</, "visible text must not contain markup");
-    return { visible: unescape(visible), context: ctx ? unescape(ctx[1]!) : null, raw };
+    return { visible: unescape(visible), context: ctx ? " " + unescape(ctx[1]!) : null, raw };
   });
 }
 
@@ -91,6 +94,11 @@ describe("page SVG", () => {
     const { letter, pages } = await render("a");
     assert.doesNotMatch(renderPageSvg(pages[0]!, 1, letter.settings), /class="guides"/);
     assert.match(renderPageSvg(pages[0]!, 1, letter.settings, { guides: true }), /<rect class="guides" x="61.2" y="61.2" width="489.6" height="669.6"/);
+  });
+  it("keeps the context space in the word's text node and hides only the next character", () => {
+    assert.equal(wordElement("Merry", " C", 1, 2), `<text class="word" x="1" y="2">Merry <tspan class="ctx" aria-hidden="true">C</tspan></text>`);
+    assert.equal(wordElement("Tom", " &", 1, 2), `<text class="word" x="1" y="2">Tom <tspan class="ctx" aria-hidden="true">&amp;</tspan></text>`);
+    assert.equal(wordElement("end.", null, 1, 2), `<text class="word" x="1" y="2">end.</text>`);
   });
   it("hides the shaping context and uses one stylesheet with the installed face only", () => {
     const css = letterCss(DEFAULT_LETTER_SETTINGS);

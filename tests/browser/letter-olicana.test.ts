@@ -85,7 +85,7 @@ describe("letter pages with Olicana Rough", () => {
       const rendered = await p.evaluate(() =>
         [...document.querySelectorAll("text.word")].map((t) => {
           const el = t as SVGTextElement;
-          const n = el.firstChild!.textContent!.length;
+          const n = el.firstChild!.textContent!.replace(/ $/, "").length; // word without its context space
           return el.querySelector("tspan.ctx") ? el.getStartPositionOfChar(n).x - el.getStartPositionOfChar(0).x : el.getComputedTextLength();
         }),
       );
@@ -134,7 +134,8 @@ describe("letter pages with Olicana Rough", () => {
     const { pages } = await renderLetter("joy to the world\njoy", big, { browser });
     for (const pl of pages[0]!.lines) {
       const w = pl.line.runs[0]!;
-      assert.ok(Math.abs(w.x - (settings.margins.left - joy!.ink!.left)) < 0.01, `x=${w.x}`);
+      // moved right by the overhang plus the ink safety allowance
+      assert.ok(Math.abs(w.x - (settings.margins.left + settings.inkSafety - joy!.ink!.left)) < 0.01, `x=${w.x}`);
     }
   });
 

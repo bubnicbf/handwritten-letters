@@ -68,7 +68,12 @@ describe("letter pages in Chromium (no Olicana Rough needed)", () => {
           errors: document.getElementsByTagName("parsererror").length,
           scripts: document.getElementsByTagName("script").length,
           words: [...document.querySelectorAll("text.word")].map((t) =>
-            [...t.childNodes].filter((n) => n.nodeType === Node.TEXT_NODE).map((n) => n.textContent).join(""),
+            [...t.childNodes]
+              .filter((n) => n.nodeType === Node.TEXT_NODE)
+              .map((n) => n.textContent)
+              .join("")
+              // the context space before the hidden next character belongs to the gap, not the word
+              .replace(t.querySelector("tspan.ctx") ? / $/ : /$^/, ""),
           ),
         }));
         assert.equal(r.errors, 0);
@@ -117,7 +122,7 @@ describe("letter pages in Chromium (no Olicana Rough needed)", () => {
       const rendered = await page.evaluate(() =>
         [...document.querySelectorAll("text.word")].map((t) => {
           const el = t as SVGTextElement;
-          const n = el.firstChild!.textContent!.length;
+          const n = el.firstChild!.textContent!.replace(/ $/, "").length; // word without its context space
           const hasCtx = el.querySelector("tspan.ctx") !== null;
           return hasCtx ? el.getStartPositionOfChar(n).x - el.getStartPositionOfChar(0).x : el.getComputedTextLength();
         }),

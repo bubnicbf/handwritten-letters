@@ -36,10 +36,24 @@ export function letterCss(settings: LetterSettings): string {
   ].join("\n");
 }
 
-/** One run as an SVG text element: visible text plus hidden shaping context. */
+/**
+ * Where the hidden context is split: the space stays in the run's own text
+ * node and only the next character goes in the hidden tspan. Chromium breaks
+ * shaping at a tspan boundary placed just before the space in a scaled (pt)
+ * coordinate system, which changed the y of “Merry” and shifted the next
+ * word by about 2pt; with the boundary after the space, words match running
+ * text exactly.
+ */
+export function splitContext(context: string | null): { lead: string; hidden: string } {
+  if (context === null) return { lead: "", hidden: "" };
+  return context.startsWith(" ") ? { lead: " ", hidden: context.slice(1) } : { lead: "", hidden: context };
+}
+
+/** One run as an SVG text element: visible text, then the hidden shaping context. */
 export function wordElement(text: string, context: string | null, x: number, y: number, extra = ""): string {
-  const ctx = context === null ? "" : `<tspan class="ctx" aria-hidden="true">${escapeXml(context)}</tspan>`;
-  return `<text class="word" x="${num(x)}" y="${num(y)}"${extra}>${escapeXml(text)}${ctx}</text>`;
+  const { lead, hidden } = splitContext(context);
+  const ctx = hidden ? `<tspan class="ctx" aria-hidden="true">${escapeXml(hidden)}</tspan>` : "";
+  return `<text class="word" x="${num(x)}" y="${num(y)}"${extra}>${escapeXml(text + lead)}${ctx}</text>`;
 }
 
 /** Opening tag for a physical page: width/height in pt and a viewBox in points. */

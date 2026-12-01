@@ -104,11 +104,14 @@ export class ChromiumMeasurer implements Measurer {
           const t = document.createElementNS(NS, "text") as SVGTextElement;
           t.setAttribute("class", "word");
           t.setAttribute("data-index", String(i));
-          t.textContent = run.text;
-          if (run.context !== null) {
+          // Same split as wordElement(): the space stays in the run's text node,
+          // only the next character is hidden (see splitContext in svg.ts).
+          const lead = run.context !== null && run.context.startsWith(" ") ? " " : "";
+          t.textContent = run.text + lead;
+          if (run.context !== null && run.context.length > lead.length) {
             const c = document.createElementNS(NS, "tspan");
             c.setAttribute("class", "ctx");
-            c.textContent = run.context;
+            c.textContent = run.context.slice(lead.length);
             t.appendChild(c);
           }
           t.setAttribute("x", "0");
