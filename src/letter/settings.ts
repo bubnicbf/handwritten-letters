@@ -1,5 +1,6 @@
 import { OLICANA_ROUGH, type InstalledFace } from "../specimen/config.js";
 import { CONTROLLED_BASELINE, type FeatureState } from "../specimen/features.js";
+import { UNVARIED, resolveVariation, type VariationSettings } from "./variation.js";
 
 /**
  * All lengths are typographic points (1/72 in). In the SVG, one user unit is
@@ -44,10 +45,14 @@ export interface LetterSettings {
    * from the drawn SVG (same positions), for the regression test.
    */
   shapingContext: boolean;
+  /** Handwriting variation: the unvaried mode ("none") or the Natural preset, with its seed. */
+  variation: VariationSettings;
 }
 
-export interface LetterSettingsInput extends Partial<Omit<LetterSettings, "margins" | "page">> {
+export interface LetterSettingsInput extends Partial<Omit<LetterSettings, "margins" | "page" | "variation">> {
   margins?: Partial<Margins>;
+  /** e.g. { preset: "natural", seed: "7" }; individual values may be overridden. */
+  variation?: Partial<VariationSettings>;
   page?: Partial<PageSize>;
   /**
    * Shortcut that keeps the left margin and sets the content width; the right
@@ -74,6 +79,7 @@ export const DEFAULT_LETTER_SETTINGS: LetterSettings = Object.freeze({
   features: Object.freeze({ ...CONTROLLED_BASELINE, liga: 1, calt: 1 }),
   face: OLICANA_ROUGH,
   shapingContext: true,
+  variation: UNVARIED,
 }) as LetterSettings;
 
 export class LetterSettingsError extends Error {
@@ -88,12 +94,13 @@ const defined = <T extends object>(o: T | undefined): Partial<T> =>
 
 export function resolveLetterSettings(input: LetterSettingsInput | LetterSettings = {}): LetterSettings {
   const d = DEFAULT_LETTER_SETTINGS;
-  const { contentWidth, margins, page, ...rest } = input as LetterSettingsInput;
+  const { contentWidth, margins, page, variation, ...rest } = input as LetterSettingsInput;
   const s: LetterSettings = {
     ...d,
     ...defined(rest),
     page: { ...d.page, ...defined(page) },
     margins: { ...d.margins, ...defined(margins) },
+    variation: resolveVariation(variation),
   } as LetterSettings;
   if (contentWidth !== undefined) {
     s.margins = { ...s.margins, right: Math.round((s.page.width - s.margins.left - contentWidth) * 1e6) / 1e6 };

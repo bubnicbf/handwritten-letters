@@ -1,11 +1,16 @@
 import type { VisualLine, WrappedLetter, WrappedParagraph } from "./layout.js";
+import { verticalGap } from "./geometry.js";
 import { contentBox } from "./settings.js";
 
 /**
  * Pagination rules (documented in docs/letter-layout.md):
  *
- * - Lines of a paragraph are one line height apart. Between paragraphs the
- *   gap is one line height plus the paragraph spacing for each blank line.
+ * - Lines of a paragraph are one line height apart, plus the line's own
+ *   interval change under the Natural preset. Between paragraphs the gap
+ *   adds the paragraph spacing for each blank line. With line clearance on
+ *   (Natural), the interval grows where needed to keep the final visible ink
+ *   of adjacent lines apart, and that extra space counts when deciding
+ *   whether a line fits on the page.
  * - The first line on a page sits at the top margin plus the larger of the
  *   typical ascent and that line's own ink, so its ink clears the margin.
  *   Spacing from blank lines before it is dropped (a page break replaces the
@@ -76,24 +81,37 @@ export function paginate(letter: WrappedLetter): Pagination {
 
   const firstBaseline = (line: VisualLine) => box.top + Math.max(letter.ascent, -line.inkTop);
   const fits = (line: VisualLine, baseline: number) => baseline + Math.max(0, line.inkBottom) <= box.bottom + EPS;
-  const lastBaseline = () => page.lines.at(-1)?.baseline ?? null;
   const newPage = () => {
     if (page.lines.length) pages.push(page);
     page = { number: pages.length + 1, lines: [] };
   };
 
-  /** Baselines for `lines` placed from the current position (null where they stop fitting). */
+  const clearance = s.variation.lineClearance;
+  /**
+   * Baseline of `line` below `prev`: the nominal interval (line height plus
+   * this line's interval change and any blank-line spacing), increased if
+   * needed so the visible ink of the two lines stays `lineClearance` apart.
+   */
+  const below = (prev: { line: VisualLine; baseline: number }, line: VisualLine, gap: number) => {
+    let interval = s.lineHeight + line.variation.intervalDelta + gap;
+    if (clearance !== null) {
+      const g = verticalGap(prev.line.inkPoints, line.inkPoints, interval);
+      if (g < clearance) interval += clearance - g;
+    }
+    return prev.baseline + interval;
+  };
+
+  /** Baselines for `lines` placed from the current position (stopping where they no longer fit). */
   const simulate = (lines: VisualLine[], gapBefore: number, startEmpty = page.lines.length === 0) => {
     const out: number[] = [];
-    let prev = startEmpty ? null : lastBaseline();
+    let prev: { line: VisualLine; baseline: number } | null = startEmpty ? null : page.lines.at(-1)!;
     for (let j = 0; j < lines.length; j++) {
       const line = lines[j]!;
-      let b: number;
-      if (prev === null) b = firstBaseline(line) + (j === 0 ? gapBefore : 0);
-      else b = prev + s.lineHeight + (j === 0 ? gapBefore : 0);
+      const g = j === 0 ? gapBefore : 0;
+      const b = prev === null ? firstBaseline(line) + g : below(prev, line, g);
       if (!fits(line, b)) break;
       out.push(b);
-      prev = b;
+      prev = { line, baseline: b };
     }
     return out;
   };
@@ -179,12 +197,12 @@ export function paginate(letter: WrappedLetter): Pagination {
     const linesA = a.lines;
     const placedA = simulate(linesA, gapA, fresh);
     if (placedA.length < linesA.length) return false;
-    let prev = placedA.at(-1)!;
+    let prev = { line: linesA.at(-1)!, baseline: placedA.at(-1)! };
     const gapB = b.blankBefore * s.paragraphSpacing;
     for (let j = 0; j < b.lines.length; j++) {
-      const bl = prev + s.lineHeight + (j === 0 ? gapB : 0);
+      const bl = below(prev, b.lines[j]!, j === 0 ? gapB : 0);
       if (!fits(b.lines[j]!, bl)) return false;
-      prev = bl;
+      prev = { line: b.lines[j]!, baseline: bl };
     }
     return true;
   }

@@ -15,6 +15,12 @@ writes print-sized SVG pages (${D.page.width}pt × ${D.page.height}pt, US Letter
 A one-page letter is written to output/letters/<name>.svg; longer letters to
 <name>-p01.svg, <name>-p02.svg, … in page order.
 
+Handwriting variation:
+  --preset natural|none        Natural (default) varies line starts, baselines, word sizes,
+                               word spacing, line spacing and word angles; none is unvaried
+  --seed <value>               Seed for the Natural preset (default 1); the same input,
+                               settings, preset and seed give the same pages
+
 Lengths accept pt (default), in, px, mm or cm, e.g. 0.85in or 17pt.
   --out <file.svg>             Output path (numbered for multi-page letters)
   --margin <len>               All four margins       (default ${D.margins.left}pt = 0.85in)
@@ -45,6 +51,8 @@ const { values, positionals } = parseArgs({
     "line-height": { type: "string" },
     "paragraph-spacing": { type: "string" },
     "tab-size": { type: "string" },
+    preset: { type: "string", default: "natural" },
+    seed: { type: "string", default: "1" },
     guides: { type: "boolean", default: false },
     "no-verify": { type: "boolean", default: false },
     help: { type: "boolean", short: "h", default: false },
@@ -61,6 +69,8 @@ const len = (v: string | undefined) => (v === undefined ? undefined : parseLengt
 try {
   const input = positionals[0]!;
   const all = len(values.margin);
+  const preset = values.preset;
+  if (preset !== "natural" && preset !== "none") throw new LetterSettingsError(`Unknown preset "${preset}" (use natural or none).`);
   const settings: LetterSettingsInput = {
     contentWidth: len(values.width),
     page: { width: len(values["page-width"]), height: len(values["page-height"]) },
@@ -68,6 +78,7 @@ try {
     lineHeight: len(values["line-height"]),
     paragraphSpacing: len(values["paragraph-spacing"]),
     tabSize: values["tab-size"] === undefined ? undefined : Number(values["tab-size"]),
+    variation: { preset, seed: values.seed },
     margins: {
       top: len(values["margin-top"]) ?? all,
       right: len(values["margin-right"]) ?? all,
@@ -92,6 +103,9 @@ try {
   console.log(
     `  ${s.page.width}×${s.page.height}pt pages, content area ${b.width.toFixed(1)}×${b.height.toFixed(1)}pt, ` +
       `${s.fontSize}pt type on ${s.lineHeight}pt baselines; ${runs} text runs.`,
+  );
+  console.log(
+    s.variation.preset === "none" ? "  Variation: none (unvaried)." : `  Variation: ${s.variation.preset}, seed ${s.variation.seed}.`,
   );
   for (const n of result.notes) console.log(`  page ${n.page}: ${n.rule.replace(/-/g, " ")} rule applied to paragraph ${n.paragraph + 1}`);
   if (result.letter.crowding.length) {

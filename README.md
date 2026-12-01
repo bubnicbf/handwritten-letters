@@ -12,13 +12,17 @@ npm install
 npm run setup:chromium        # once
 npm run letter -- specimen.txt            # -> output/letters/specimen.svg, or specimen-p01.svg, -p02.svg, …
 npm run letter -- specimen.txt --guides   # show the 0.85in margins
+npm run letter -- specimen.txt --seed 7   # Natural handwriting variation, another seed
+npm run letter -- specimen.txt --preset none   # no variation
 ```
 
 Defaults: US Letter portrait, 0.85in margins, 17pt type on 25pt baselines, and
 12.5pt added per blank line. Newlines are hard breaks. Pages keep at least two
 lines of a paragraph on each side of a break where possible, and keep a
 sign-off with its signature. Long URLs wrap without inserting anything.
-Characters the face lacks are reported with their line and column. See
+Characters the face lacks are reported with their line and column. The
+Natural preset (default, seed 1) adds small seeded variation: line starts,
+baseline drift, word size, spacing, line spacing and word angle. See
 [docs/letter-layout.md](docs/letter-layout.md) for the rules, options and
 diagnostics.
 

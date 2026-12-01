@@ -5,7 +5,9 @@ writes print-sized SVG pages, one `<text>` element per word. Measurement and
 rendering both happen in local Chromium with the same stylesheet, so line and
 page breaks are decided by the glyphs that are actually drawn.
 
-Out of scope here: editing UI, handwriting variation and PDF export.
+Words can vary slightly in position, size, spacing and angle with the seeded
+**Natural** preset (see [Handwriting variation](#handwriting-variation-natural-preset)).
+Out of scope here: editing UI and PDF export.
 
 ## Command
 
@@ -13,6 +15,8 @@ Out of scope here: editing UI, handwriting variation and PDF export.
 npm run letter -- specimen.txt                  # -> output/letters/specimen-p01.svg, -p02.svg, …
 npm run letter -- specimen.txt --guides         # draw the content area as a dashed box
 npm run letter -- specimen.txt --margin 1in --out output/letters/wide-margins.svg
+npm run letter -- specimen.txt --seed 7          # Natural variation, another seed
+npm run letter -- specimen.txt --preset none     # unvaried: the exact pre-variation layout
 npm run letter -- --help
 ```
 
@@ -241,6 +245,77 @@ The command prints each rule it applied, such as
 - Anything else is an ordinary paragraph. For example, “Your friend, as
   always, is here.” is a body paragraph.
 
+## Handwriting variation (Natural preset)
+
+The command uses the **Natural** preset with seed `1` unless told otherwise.
+`--preset none` gives the unvaried layout: the same positions, sizes and breaks
+as before variation existed (the SVG root only gains `data-variation="none"`). In code, `LetterSettingsInput.variation` takes
+`{ preset: "natural" | "none", seed, …overrides }`. The library default is
+`none`.
+
+| Layer | Natural limit | How it is applied |
+| --- | --- | --- |
+| Line start | 0–3pt to the right | Per line. Reduced when the first word's ink would cross the left margin. |
+| Baseline drift | up to ±2pt | A smooth curve along each line, the sum of two sines. Words sit on the curve at their own x. |
+| Word size | ±4% of the font size | Whole words. Each word's size follows the previous one (correlation 0.6), so neighbours are similar. Words are measured at the size they are drawn. |
+| Word spacing | ±12% of the measured space | Per gap. Explicit space characters and the hidden shaping context are unchanged; only the x offset varies. |
+| Minimum ink gap | 1.5pt | Space is added when variation would bring two words' visible ink, flourishes included, closer than 1.5pt or than the font's own gap, whichever is smaller. |
+| Line spacing | ±1.5pt on the 25pt interval | Per line. The interval then grows until the ink of adjacent lines is at least 1pt apart, column by column. Pagination counts the grown interval. |
+| Word angle | up to 0.75° | The local slope of the drift curve plus up to ±0.25° of jitter, capped at 0.75°. Each word rotates about its own baseline origin. |
+
+**Determinism.** Every random value is a hash of the seed and a stable key:
+the word's source line and column, or the line's source line and wrap index.
+The same input, settings, preset and seed give identical pages. A word moved
+to another line or page by wrapping or pagination keeps its size, spacing
+factor and jitter. A line moved to another page keeps its start offset,
+interval change and drift.
+
+**Order of operations.**
+
+1. Choose each word's size and spacing factor, then measure it at that size.
+2. Wrap. Each candidate word is placed with its drift, angle and spacing, and
+   its rotated ink silhouette is checked against the right margin.
+3. If the transformed word does not fit, it is retried with the variation
+   reduced (no tilt, no extra spacing). If it still does not fit, it wraps.
+   Long tokens are split as before, and fallback-glyph and too-wide errors
+   are unchanged.
+4. Paginate with the final geometry: each line's interval includes its
+   variation and any clearance it needed. Orphan, widow and keep-closing rules
+   are unchanged.
+
+The ink silhouette is the measured glyph pixels' extreme per 1pt row and
+column, rotated with the word. After writing, the usual Chromium check
+measures the rendered, transformed pages against all four margins.
+
+In the SVG, a varied word has `y` = baseline + drift, a `font-size` style
+when its size differs from 17pt, and `transform="rotate(a x y)"` about its
+own origin. The root records `data-variation` and `data-seed`.
+
+### Tuning notes
+
+These were reviewed at 100% in Chromium with the real font, unvaried and with
+seeds 1, 2, 3 (`specimen.txt`, 2 pages) and seeds 1 and 7
+(`tests/fixtures/letter-long.txt`, 4 pages):
+
+- **Minimum ink gap.** The first version required a flat 1.5pt between every
+  pair of words. Olicana Rough often sets flourishes closer than that at its
+  own spacing, for example "Thank you", "properly" and "Théo,". The flat rule
+  widened those pairs by 3–5pt and the gaps looked uneven. Now the required
+  gap is 1.5pt or the pair's gap at the font's own spacing (with the same
+  drift and angle), whichever is smaller. Variation therefore never makes a
+  pair tighter than the font does, and no pair is pushed apart beyond it.
+  After the change, the added space across all reviewed pages was 0.02–0.6pt
+  per pair.
+- Line intervals in the reviewed pages range about 23.6–38.8pt. The large
+  ones are lines whose descenders meet tall ascenders below.
+- Page counts matched the unvaried layout for both texts. Every page's ink
+  stayed inside the 0.85in margins. Keep-closing still applied on the long
+  letter.
+- The other starting values were kept.
+
+**Paper check: pending.** Pages have not yet been printed and compared on
+paper at 100% scale.
+
 ## Font fallback diagnostics
 
 The installed face must draw every character; Chromium is never allowed to
@@ -298,6 +373,15 @@ npm run typecheck
   - blank lines at page breaks and at the start and end,
   - orphan and widow moves, and unavoidable splits on tight pages,
   - closings and postscripts.
+- `tests/unit/letter-variation.test.ts`:
+  - presets, seed reproduction, different seeds, and the unvaried mode matching
+    the original layout,
+  - each layer's limits over many seeds, size smoothness and drift smoothness,
+  - left-margin clamping, the right margin under tilt, the minimum ink gap and
+    line clearance, each tested separately,
+  - a word and a line keeping their variation when moved,
+  - a wrap changed by variation, text order, the bottom margin and closings
+    kept together.
 - `tests/unit/letter-structure.test.ts`: closing and postscript recognition.
 - `tests/unit/letter-svg.test.ts`:
   - print defaults and page naming,
@@ -323,6 +407,18 @@ npm run typecheck
     fires,
   - accented names pass, and ☃ is flagged at line 3, columns 13 and 24,
   - output is deterministic.
+- `tests/browser/letter-variation-olicana.test.ts` (needs Olicana Rough), the
+  Natural preset measured from rendered pixels:
+  - the note and the multi-page letter with seeds 1–3, with all transformed
+    ink inside the margins, every word in Olicana Rough, and the full text in
+    order,
+  - a seed reproduces exactly and seeds differ; the unvaried mode adds no
+    transforms,
+  - a right flourish near the margin stays inside it,
+  - a tight pair ("Thank you") is never closer than the minimum or the font's
+    own gap,
+  - tall ascenders below deep descenders on adjacent lines stay apart,
+  - ligatures and contextual forms survive in rotated, resized runs.
 
 Fixtures: `tests/fixtures/letter-sample.txt` (short) and
 `tests/fixtures/letter-long.txt` (several pages, with an address block, a long

@@ -2,6 +2,7 @@ import { PNG } from "pngjs";
 import type { Browser, CDPSession, Page } from "playwright";
 import { openPage, waitForFonts } from "../render/browser.js";
 import { FontUnavailableError, isInstalledFace, type PlatformFontUsage } from "../render/font-check.js";
+import type { Pt } from "./geometry.js";
 import type { GraphemeFallback, InkBox, Measurer, RunMetrics, RunRequest } from "./layout.js";
 import { PX_PER_PT, type LetterSettings } from "./settings.js";
 import { LETTER_FAMILY, letterCss } from "./svg.js";
@@ -85,7 +86,7 @@ export class ChromiumMeasurer implements Measurer {
 
   /** Place as many runs as fit on one sheet; returns their cells (in points). */
   private async layoutSheet(runs: readonly RunRequest[]): Promise<{ cells: Cell[]; count: number; height: number; width: number }> {
-    const fs = this.settings.fontSize;
+    const fs = Math.max(this.settings.fontSize, ...runs.map((r) => r.size ?? 0));
     const pad = { x: Math.ceil(fs * 2.5), top: Math.ceil(fs * 2.25), bottom: Math.ceil(fs * 1.75) };
     return this.page.evaluate(
       ({ runs, pad, sheetWidth, maxHeight }) => {
@@ -104,6 +105,8 @@ export class ChromiumMeasurer implements Measurer {
           const t = document.createElementNS(NS, "text") as SVGTextElement;
           t.setAttribute("class", "word");
           t.setAttribute("data-index", String(i));
+          // Measure at the size it will render (same inline style as the page SVG).
+          if (run.size !== undefined) t.setAttribute("style", `font-size: ${Math.round(run.size * 1000) / 1000}px`);
           // Same split as wordElement(): the space stays in the run's text node,
           // only the next character is hidden (see splitContext in svg.ts).
           const lead = run.context !== null && run.context.startsWith(" ") ? " " : "";
@@ -231,6 +234,9 @@ export class ChromiumMeasurer implements Measurer {
     let minY = Infinity;
     let maxX = -1;
     let maxY = -1;
+    // Silhouette: extreme ink per 1pt row and per 1pt column, relative to origin and baseline.
+    const rows = new Map<number, [number, number]>();
+    const cols = new Map<number, [number, number]>();
     for (let y = y0; y < y1; y++) {
       for (let x = x0; x < x1; x++) {
         const i = (y * png.width + x) * 4;
@@ -239,10 +245,29 @@ export class ChromiumMeasurer implements Measurer {
           if (x > maxX) maxX = x;
           if (y < minY) minY = y;
           if (y > maxY) maxY = y;
+          const rx0 = x / s - cell.originX;
+          const rx1 = (x + 1) / s - cell.originX;
+          const ry0 = y / s - cell.baseline;
+          const ry1 = (y + 1) / s - cell.baseline;
+          const rk = Math.floor((ry0 + ry1) / 2);
+          const r = rows.get(rk);
+          if (!r) rows.set(rk, [rx0, rx1]);
+          else {
+            if (rx0 < r[0]) r[0] = rx0;
+            if (rx1 > r[1]) r[1] = rx1;
+          }
+          const ck = Math.floor((rx0 + rx1) / 2);
+          const c = cols.get(ck);
+          if (!c) cols.set(ck, [ry0, ry1]);
+          else {
+            if (ry0 < c[0]) c[0] = ry0;
+            if (ry1 > c[1]) c[1] = ry1;
+          }
         }
       }
     }
     let ink: InkBox | null = null;
+    let points: Pt[] | undefined;
     if (maxX >= 0) {
       if (minX <= x0 || maxX >= x1 - 1 || minY <= y0 || maxY >= y1 - 1) {
         throw new Error(`Ink of “${run.text}” reaches the edge of its measuring cell; the flourish is larger than expected.`);
@@ -253,7 +278,10 @@ export class ChromiumMeasurer implements Measurer {
         top: minY / s - cell.baseline,
         bottom: (maxY + 1) / s - cell.baseline,
       };
+      points = [];
+      for (const [k, [l, r]] of rows) points.push({ x: l, y: k + 0.5 }, { x: r, y: k + 0.5 });
+      for (const [k, [t, b]] of cols) points.push({ x: Math.min(Math.max(k + 0.5, ink.left), ink.right), y: t }, { x: Math.min(Math.max(k + 0.5, ink.left), ink.right), y: b });
     }
-    return { advance: cell.advance, gap: cell.gap, ink };
+    return { advance: cell.advance, gap: cell.gap, ink, points };
   }
 }

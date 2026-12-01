@@ -1,16 +1,20 @@
+import { boundsOf, horizontalGap, placePoints, placedBox, boxPoints, type Placement, type Pt } from "./geometry.js";
 import { contentBox, resolveLetterSettings, type LetterSettings, type LetterSettingsInput } from "./settings.js";
 import { letterStructure, type ParagraphKind } from "./structure.js";
 import { codePointLength, codePoints, firstCodePoint, graphemes, parseLetterText, type InputLine, type TextLine } from "./text.js";
+import { clamp, gapFactor, lineVariation, tiltJitter, wordSizes, type LineVariation } from "./variation.js";
 
 /**
  * A run to shape: a word (or a fragment of a long token), optionally followed
  * by hidden context (a space and the next word's first character) that is
- * shaped but never drawn.
+ * shaped but never drawn, at a given font size.
  */
 export interface RunRequest {
   text: string;
-  /** Hidden context drawn after the run, e.g. " C"; null at the end of a line. */
+  /** Context after the run, e.g. " C"; null at the end of a line. */
   context: string | null;
+  /** Font size in points; the base size when omitted. */
+  size?: number;
 }
 
 export interface InkBox {
@@ -36,6 +40,8 @@ export interface RunMetrics {
   gap: number;
   /** Visible ink of the run; null if it draws nothing. */
   ink: InkBox | null;
+  /** Ink silhouette (row and column extremes), relative to origin and baseline. */
+  points?: Pt[];
   /** Graphemes of the run's own text that fell back to another font. */
   fallback?: GraphemeFallback[];
 }
@@ -45,12 +51,33 @@ export interface Measurer {
   measure(runs: readonly RunRequest[]): Promise<RunMetrics[]>;
 }
 
+/** The variation a run was given (all zero/one in the unvaried mode). */
+export interface RunVariation {
+  /** Rendered size / base size. */
+  sizeFactor: number;
+  /** Factor assigned to the measured gap after this run. */
+  gapFactor: number;
+  /** Factor actually used for the gap before this run (the previous run's, or ≤ 1 when reduced). */
+  gapBeforeFactor: number;
+  /** Extra points added to the gap before this run to keep the minimum ink gap. */
+  inkGapAdded: number;
+  /** True when tilt and spacing variation were dropped so the run fits its line. */
+  reduced: boolean;
+}
+
 export interface PlacedRun {
   text: string;
   context: string | null;
+  /** Font size in points. */
+  size: number;
   /** Origin of the run's first glyph, in points. */
   x: number;
+  /** Baseline offset from the line's nominal baseline (+ = down), in points. */
+  dy: number;
+  /** Rotation around the run's baseline origin, degrees (+ = clockwise, as in SVG). */
+  angle: number;
   metrics: RunMetrics;
+  variation: RunVariation;
   sourceLine: number;
   /** 1-based code-point column of the run's first character in its source line. */
   column: number;
@@ -63,9 +90,12 @@ export interface VisualLine {
   /** True when this line continues a wrapped input line. */
   continuation: boolean;
   runs: PlacedRun[];
-  /** Highest ink above the baseline (≤ 0) and lowest below it (≥ 0), in points. */
+  /** Highest ink above the nominal baseline (≤ 0) and lowest below it (≥ 0), with the ink safety, in points. */
   inkTop: number;
   inkBottom: number;
+  /** Final ink silhouette of the whole line, relative to its nominal baseline (for line clearance). */
+  inkPoints: Pt[];
+  variation: { requestedOffset: number; startOffset: number; intervalDelta: number };
 }
 
 export interface WrappedParagraph {
@@ -150,7 +180,7 @@ export function contextFor(next: string | undefined): string | null {
   return next !== undefined ? ` ${firstCodePoint(next)}` : null;
 }
 
-export const runKey = (r: RunRequest): string => JSON.stringify([r.text, r.context]);
+export const runKey = (r: RunRequest): string => JSON.stringify([r.text, r.context, r.size ?? null]);
 
 /** Characters after which a long token may break (URLs, paths, compounds). */
 const BREAK_AFTER = new Set([..."/-‐‑–—?&=_.,;:#~+|\\@"]);
@@ -158,28 +188,48 @@ const BREAK_AFTER = new Set([..."/-‐‑–—?&=_.,;:#~+|\\@"]);
 /** Measurement cache: each distinct run is measured once, in batches. */
 export class RunCache {
   private readonly metrics = new Map<string, RunMetrics>();
-  constructor(private readonly measurer: Measurer) {}
+  constructor(
+    private readonly measurer: Measurer,
+    private readonly baseSize: number,
+  ) {}
+  private norm(r: RunRequest): RunRequest {
+    return r.size === undefined || r.size === this.baseSize ? { text: r.text, context: r.context } : r;
+  }
   async ensure(runs: readonly RunRequest[]): Promise<void> {
     const missing = new Map<string, RunRequest>();
-    for (const r of runs) if (!this.metrics.has(runKey(r))) missing.set(runKey(r), r);
+    for (const raw of runs) {
+      const r = this.norm(raw);
+      if (!this.metrics.has(runKey(r))) missing.set(runKey(r), r);
+    }
     if (missing.size === 0) return;
     const list = [...missing.values()];
     const measured = await this.measurer.measure(list);
     list.forEach((r, i) => this.metrics.set(runKey(r), measured[i]!));
   }
-  get(text: string, context: string | null): RunMetrics {
-    const m = this.metrics.get(runKey({ text, context }));
-    if (!m) throw new Error(`Run not measured: ${JSON.stringify([text, context])}`);
+  get(text: string, context: string | null, size?: number): RunMetrics {
+    const m = this.metrics.get(runKey(this.norm({ text, context, size })));
+    if (!m) throw new Error(`Run not measured: ${JSON.stringify([text, context, size])}`);
     return m;
   }
 }
 
 const round = (n: number) => Math.round(n * 1000) / 1000;
 
+interface WordPlan {
+  text: string;
+  column: number;
+  size: number;
+  key: string;
+  gapFactor: number;
+  tiltJitter: number;
+  context: string | null;
+}
+
 /**
  * Wrap every input line within the content width. A run fits if both its
- * advance and its visible ink end inside the right margin, in every form it
- * may be drawn in (followed by the next word, or ending the line).
+ * advance and its final (offset, rotated) visible ink end inside the right
+ * margin, in every form it may be drawn in (followed by the next word, or
+ * ending the line). Sizes and spacing are chosen before wrapping.
  */
 export async function wrapLetter(
   text: string | readonly InputLine[],
@@ -187,20 +237,36 @@ export async function wrapLetter(
   measurer: Measurer,
 ): Promise<WrappedLetter> {
   const settings = resolveLetterSettings(settingsInput);
+  const v = settings.variation;
   const input = typeof text === "string" ? parseLetterText(text) : text;
   const structure = letterStructure(input);
   const box = contentBox(settings);
-  const cache = new RunCache(measurer);
+  const cache = new RunCache(measurer, settings.fontSize);
 
-  // Measure every word as it may be drawn: followed by the next word, and at a line end.
-  const first: RunRequest[] = [SPACE_PROBE, ASCENT_PROBE];
+  // Plan every word's own variation from its source position, so it does not
+  // change if the word moves to another line or the line to another page.
+  const plans = new Map<TextLine, WordPlan[]>();
   for (const p of structure.paragraphs) {
+    const words = p.lines.flatMap((line) => line.words.map((w, i) => ({ line, i, key: `${line.sourceLine}:${line.columns[i]}` })));
+    const sizes = wordSizes(v, settings.fontSize, p.index, words);
+    let k = 0;
     for (const line of p.lines) {
-      line.words.forEach((w, i) => {
-        first.push({ text: w, context: null });
-        const ctx = contextFor(line.words[i + 1]);
-        if (ctx !== null) first.push({ text: w, context: ctx });
-      });
+      plans.set(
+        line,
+        line.words.map((w, i) => {
+          const key = `${line.sourceLine}:${line.columns[i]}`;
+          return { text: w, column: line.columns[i]!, size: sizes[k++]!, key, gapFactor: gapFactor(v, key), tiltJitter: tiltJitter(v, key), context: contextFor(line.words[i + 1]) };
+        }),
+      );
+    }
+  }
+
+  // Measure every word at its own size as it may be drawn: followed by the next word, and at a line end.
+  const first: RunRequest[] = [SPACE_PROBE, ASCENT_PROBE];
+  for (const words of plans.values()) {
+    for (const w of words) {
+      first.push({ text: w.text, context: null, size: w.size });
+      if (w.context !== null) first.push({ text: w.text, context: w.context, size: w.size });
     }
   }
   await cache.ensure(first);
@@ -210,7 +276,7 @@ export async function wrapLetter(
   const paragraphs: WrappedParagraph[] = [];
   for (const p of structure.paragraphs) {
     const lines: VisualLine[] = [];
-    for (const line of p.lines) lines.push(...(await wrapLine(line, settings, box, cache, spaceAdvance)));
+    for (const line of p.lines) lines.push(...(await wrapLine(line, plans.get(line)!, settings, box, cache, spaceAdvance)));
     paragraphs.push({ index: p.index, kind: p.kind, blankBefore: p.blankBefore, keepWithNext: p.keepWithNext, lines });
   }
 
@@ -224,7 +290,7 @@ export async function wrapLetter(
         const a = line.runs[i - 1]!;
         const b = line.runs[i]!;
         if (a.metrics.ink && b.metrics.ink) {
-          const overlap = a.x + a.metrics.ink.right - (b.x + b.metrics.ink.left);
+          const overlap = placedBox(a.metrics.ink, a.metrics.points, a).right - placedBox(b.metrics.ink, b.metrics.points, b).left;
           if (overlap > EPS) crowding.push({ sourceLine: line.sourceLine, left: a.text, right: b.text, overlap: round(overlap) });
         }
       }
@@ -233,79 +299,185 @@ export async function wrapLetter(
   return { settings, paragraphs, trailingBlank: structure.trailingBlank, ascent, spaceAdvance, crowding };
 }
 
-interface Cursor {
-  runs: PlacedRun[];
-  continuation: boolean;
+type Box = ReturnType<typeof contentBox>;
+
+class LineBuilder {
+  runs: PlacedRun[] = [];
+  readonly lv: LineVariation;
+  requestedOffset: number;
+  appliedOffset = 0;
+  constructor(
+    readonly sourceLine: number,
+    readonly index: number,
+    readonly settings: LetterSettings,
+    readonly box: Box,
+  ) {
+    this.lv = lineVariation(settings.variation, `${sourceLine}:${index}`, box.width);
+    this.requestedOffset = this.lv.startOffset;
+  }
+  get continuation() {
+    return this.index > 0;
+  }
+  /** Baseline offset and tilt for a run starting at x. */
+  pose(x: number, jitter: number, reduced: boolean): { dy: number; angle: number } {
+    const t = (x - this.box.left) / this.box.width;
+    const dy = this.lv.drift(t);
+    const maxTilt = this.settings.variation.tilt;
+    if (maxTilt === 0 || reduced) return { dy, angle: 0 };
+    const slopeDeg = (Math.atan(this.lv.slope(t)) * 180) / Math.PI;
+    return { dy, angle: round(clamp(slopeDeg + jitter, -maxTilt, maxTilt)) };
+  }
+}
+
+/** Final ink box of a run variant at a placement, with the ink safety allowance. */
+function inkAt(m: RunMetrics, p: Placement, safe: number): { left: number; right: number; top: number; bottom: number } | null {
+  if (!m.ink) return null;
+  const b = placedBox(m.ink, m.points, p);
+  return { left: b.left - safe, right: b.right + safe, top: b.top - safe, bottom: b.bottom + safe };
 }
 
 async function wrapLine(
   line: TextLine,
+  words: WordPlan[],
   settings: LetterSettings,
-  box: ReturnType<typeof contentBox>,
+  box: Box,
   cache: RunCache,
   spaceAdvance: number,
 ): Promise<VisualLine[]> {
+  const v = settings.variation;
+  const safe = settings.inkSafety;
   const out: VisualLine[] = [];
   const indent = (line.indent.spaces + settings.tabSize * line.indent.tabs) * spaceAdvance;
-  let cur: Cursor = { runs: [], continuation: false };
+  let cur = new LineBuilder(line.sourceLine, 0, settings, box);
 
   const finish = () => {
     const last = cur.runs.at(-1);
     if (last && last.context !== null) {
       last.context = null; // a line-final run is shaped without following context
-      last.metrics = cache.get(last.text, null);
+      last.metrics = cache.get(last.text, null, last.size);
     }
-    if (cur.runs.length) out.push(toVisualLine(line.sourceLine, cur, settings));
-    cur = { runs: [], continuation: true };
-  };
-  const safe = settings.inkSafety;
-  const startX = (variants: RunMetrics[]) => {
-    const start = box.left + (cur.continuation || out.length ? 0 : indent);
-    // Keep a left overhang (e.g. a sweeping j) inside the margin.
-    return Math.max(start, box.left + Math.max(0, ...variants.map((v) => (v.ink ? safe - v.ink.left : 0))));
-  };
-  const reach = (x: number, variants: RunMetrics[]) =>
-    Math.max(...variants.map((v) => x + Math.max(v.advance, v.ink ? v.ink.right + safe : 0)));
-  const nextX = () => {
-    const prev = cur.runs.at(-1)!;
-    return prev.x + prev.metrics.advance + prev.metrics.gap;
+    if (cur.runs.length) out.push(toVisualLine(cur, settings));
+    cur = new LineBuilder(line.sourceLine, cur.index + 1, settings, box);
   };
 
-  for (let i = 0; i < line.words.length; i++) {
-    const word = line.words[i]!;
-    const column = line.columns[i]!;
-    const ctx = contextFor(line.words[i + 1]);
-    const variants = () => [cache.get(word, null), ...(ctx !== null ? [cache.get(word, ctx)] : [])];
-    const place = (x: number) =>
-      cur.runs.push({ text: word, context: ctx, x, metrics: cache.get(word, ctx), sourceLine: line.sourceLine, column });
+  const variantsOf = (w: WordPlan, ctx: string | null) => [cache.get(w.text, null, w.size), ...(ctx !== null ? [cache.get(w.text, ctx, w.size)] : [])];
+  /** Does the run fit at this placement in every form it may be drawn in? */
+  const fitsRight = (variants: RunMetrics[], p: Placement) =>
+    variants.every((m) => p.x + m.advance <= box.right + EPS && (inkAt(m, p, safe)?.right ?? -Infinity) <= box.right + EPS);
 
-    if (cur.runs.length) {
-      const x = nextX();
-      if (reach(x, variants()) <= box.right + EPS) {
-        place(x);
+  /** Place the first run of a line: start offset, clamped so the ink stays inside the left margin. */
+  const startPlacement = (variants: RunMetrics[], jitter: number, reduced: boolean) => {
+    const base = box.left + (cur.continuation ? 0 : indent);
+    let x = base + (reduced ? Math.min(0, cur.requestedOffset) : cur.requestedOffset);
+    let pose = cur.pose(x, jitter, reduced);
+    for (let iter = 0; iter < 4; iter++) {
+      const left = Math.min(...variants.map((m) => inkAt(m, { x, ...pose }, safe)?.left ?? Infinity));
+      const deficit = box.left - left; // ink must not cross the left margin: reduce the offset to fit
+      if (deficit <= EPS) break;
+      x += deficit;
+      pose = cur.pose(x, jitter, reduced);
+    }
+    return { x, ...pose };
+  };
+
+  /** Next run's placement after the previous one, keeping the minimum ink gap. */
+  const nextPlacement = (prev: PlacedRun, variants: RunMetrics[], jitter: number, reduced: boolean) => {
+    const factor = reduced ? Math.min(1, prev.variation.gapFactor) : prev.variation.gapFactor;
+    let x = prev.x + prev.metrics.advance + prev.metrics.gap * factor;
+    let pose = cur.pose(x, jitter, reduced);
+    let added = 0;
+    if (v.minInkGap !== null && prev.metrics.ink) {
+      const prevPts = placePoints(prev.metrics.points ?? boxPoints(prev.metrics.ink), prev);
+      const inkGapAt = (px: number, pp: { dy: number; angle: number }) => {
+        let gap = Infinity;
+        for (const m of variants) {
+          if (!m.ink) continue;
+          gap = Math.min(gap, horizontalGap(prevPts, placePoints(m.points ?? boxPoints(m.ink), { x: px, ...pp })));
+        }
+        return gap;
+      };
+      // The minimum is 1.5pt (minInkGap) or the pair's gap at the font's own spacing, whichever is
+      // smaller: variation may not make a pair tighter than that, but pairs the font sets close
+      // (a flourish reaching toward the next word) are not forced apart.
+      const nominalX = prev.x + prev.metrics.advance + prev.metrics.gap;
+      const required = Math.min(v.minInkGap, inkGapAt(nominalX, cur.pose(nominalX, jitter, reduced)));
+      for (let iter = 0; iter < 4; iter++) {
+        const gap = inkGapAt(x, pose);
+        const need = required - gap;
+        if (need <= EPS) break;
+        x += need;
+        added += need;
+        pose = cur.pose(x, jitter, reduced);
+      }
+    }
+    return { p: { x, ...pose }, added, factor };
+  };
+
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i]!;
+    const ctx = w.context;
+    const variants = variantsOf(w, ctx);
+    const placeRun = (p: Placement, added: number, reduced: boolean, before = 1) => {
+      cur.runs.push({
+        text: w.text,
+        context: ctx,
+        size: w.size,
+        x: p.x,
+        dy: p.dy,
+        angle: p.angle,
+        metrics: cache.get(w.text, ctx, w.size),
+        variation: { sizeFactor: round(w.size / settings.fontSize), gapFactor: w.gapFactor, gapBeforeFactor: before, inkGapAdded: round(added), reduced },
+        sourceLine: line.sourceLine,
+        column: w.column,
+      });
+    };
+
+    const prev = cur.runs.at(-1);
+    if (prev) {
+      const full = nextPlacement(prev, variants, w.tiltJitter, false);
+      if (fitsRight(variants, full.p)) {
+        placeRun(full.p, full.added, false, full.factor);
+        continue;
+      }
+      // Reduce the transform (no tilt, no widened gap) before giving up on this line.
+      const reduced = nextPlacement(prev, variants, w.tiltJitter, true);
+      if ((reduced.p.angle !== full.p.angle || reduced.factor !== full.factor) && fitsRight(variants, reduced.p)) {
+        placeRun(reduced.p, reduced.added, true, reduced.factor);
         continue;
       }
       finish();
     }
-    const x = startX(variants());
-    if (reach(x, variants()) <= box.right + EPS) {
-      place(x);
+    // First on its line.
+    const full = startPlacement(variants, w.tiltJitter, false);
+    if (fitsRight(variants, full)) {
+      cur.appliedOffset = round(full.x - (box.left + (cur.continuation ? 0 : indent)));
+      placeRun(full, 0, false);
+      continue;
+    }
+    const reduced = startPlacement(variants, w.tiltJitter, true);
+    if (fitsRight(variants, reduced)) {
+      cur.appliedOffset = round(reduced.x - (box.left + (cur.continuation ? 0 : indent)));
+      placeRun(reduced, 0, true);
       continue;
     }
     // Too long for an empty line: split it into fragments, each on its own line.
-    const fragments = await splitToken(word, ctx, line.sourceLine, column, settings, box, cache, startX, reach);
+    const fragments = await splitToken(w, line.sourceLine, settings, box, cache, (vs) => startPlacement(vs, 0, true), fitsRight);
     fragments.forEach((f, k) => {
       const last = k === fragments.length - 1;
       const fctx = last ? ctx : null;
-      const metrics = cache.get(f.text, fctx);
-      const fx = startX(last ? [cache.get(f.text, null), ...(ctx !== null ? [metrics] : [])] : [metrics]);
+      const fv = [cache.get(f.text, null, w.size), ...(fctx !== null ? [cache.get(f.text, fctx, w.size)] : [])];
+      const p = startPlacement(fv, 0, true);
       cur.runs.push({
         text: f.text,
         context: fctx,
-        x: fx,
-        metrics,
+        size: w.size,
+        x: p.x,
+        dy: p.dy,
+        angle: 0,
+        metrics: cache.get(f.text, fctx, w.size),
+        variation: { sizeFactor: round(w.size / settings.fontSize), gapFactor: w.gapFactor, gapBeforeFactor: 1, inkGapAdded: 0, reduced: true },
         sourceLine: line.sourceLine,
-        column: column + f.offset,
+        column: w.column + f.offset,
         fragment: { part: k + 1, parts: fragments.length },
       });
       if (!last) finish();
@@ -318,36 +490,37 @@ async function wrapLine(
 /**
  * Split a token that cannot fit on an empty line. Each fragment except the
  * last fills one line and is measured exactly as drawn there (line-final, no
- * context). Breaks prefer positions after / - ? & = _ . and similar; if none
- * fits, the token is cut at the last grapheme boundary that fits. No hyphen
- * is added and no character is dropped or changed.
+ * context, at the token's size). Breaks prefer positions after / - ? & = _ .
+ * and similar; if none fits, the token is cut at the last grapheme boundary
+ * that fits. No hyphen is added and no character is dropped or changed.
  */
 async function splitToken(
-  word: string,
-  ctx: string | null,
+  w: WordPlan,
   sourceLine: number,
-  column: number,
   settings: LetterSettings,
-  box: ReturnType<typeof contentBox>,
+  box: Box,
   cache: RunCache,
-  startX: (v: RunMetrics[]) => number,
-  reach: (x: number, v: RunMetrics[]) => number,
+  place: (v: RunMetrics[]) => Placement,
+  fitsRight: (v: RunMetrics[], p: Placement) => boolean,
 ): Promise<{ text: string; offset: number }[]> {
+  const word = w.text;
+  const ctx = w.context;
+  const size = w.size;
   const g = graphemes(word);
   const fragments: { text: string; offset: number }[] = [];
   const textOf = (a: number, b: number) => g.slice(a, b).map((x) => x.text).join("");
   const fitsAlone = (t: string) => {
-    const v = [cache.get(t, null)];
-    return reach(startX(v), v) <= box.right + EPS;
+    const v = [cache.get(t, null, size)];
+    return fitsRight(v, place(v));
   };
   let pos = 0;
   let offsetCp = 0;
   while (pos < g.length) {
     const rest = textOf(pos, g.length);
-    const restRuns: RunRequest[] = [{ text: rest, context: null }, ...(ctx !== null ? [{ text: rest, context: ctx }] : [])];
+    const restRuns: RunRequest[] = [{ text: rest, context: null, size }, ...(ctx !== null ? [{ text: rest, context: ctx, size }] : [])];
     await cache.ensure(restRuns);
-    const restVariants = restRuns.map((r) => cache.get(r.text, r.context));
-    if (reach(startX(restVariants), restVariants) <= box.right + EPS) {
+    const restVariants = restRuns.map((r) => cache.get(r.text, r.context, size));
+    if (fitsRight(restVariants, place(restVariants))) {
       fragments.push({ text: rest, offset: offsetCp });
       break;
     }
@@ -356,7 +529,7 @@ async function splitToken(
     for (let e = pos + 1; e < g.length; e++) {
       if (BREAK_AFTER.has(g[e - 1]!.text) && !BREAK_AFTER.has(g[e]!.text)) opportunities.push(e);
     }
-    await cache.ensure(opportunities.map((e) => ({ text: textOf(pos, e), context: null })));
+    await cache.ensure(opportunities.map((e) => ({ text: textOf(pos, e), context: null, size })));
     let cut = -1;
     for (const e of opportunities) if (fitsAlone(textOf(pos, e))) cut = e;
     // 2. Otherwise the longest grapheme prefix that fits (search in measured batches).
@@ -368,7 +541,7 @@ async function splitToken(
         const probes: number[] = [];
         for (let e = lo + step; e < hi; e += step) probes.push(e);
         if (!probes.length) break;
-        await cache.ensure(probes.map((e) => ({ text: textOf(pos, e), context: null })));
+        await cache.ensure(probes.map((e) => ({ text: textOf(pos, e), context: null, size })));
         let newLo = lo;
         let newHi = hi;
         for (const e of probes) {
@@ -384,10 +557,11 @@ async function splitToken(
       }
       if (lo === pos) {
         const one = g[pos]!.text;
-        await cache.ensure([{ text: one, context: null }]);
-        const v = [cache.get(one, null)];
-        const x = startX(v);
-        throw new GraphemeTooWideError(one, sourceLine, column + offsetCp, reach(x, v) - box.left, box.width);
+        await cache.ensure([{ text: one, context: null, size }]);
+        const v = [cache.get(one, null, size)];
+        const p = place(v);
+        const reach = Math.max(p.x + v[0]!.advance, (inkAt(v[0]!, p, settings.inkSafety)?.right ?? 0));
+        throw new GraphemeTooWideError(one, sourceLine, w.column + offsetCp, reach - box.left, box.width);
       }
       cut = lo;
     }
@@ -399,19 +573,30 @@ async function splitToken(
   return fragments;
 }
 
-function toVisualLine(sourceLine: number, cur: Cursor, _settings: LetterSettings): VisualLine {
-  const runs = cur.runs.map((r) => ({ ...r, x: round(r.x) }));
+function toVisualLine(cur: LineBuilder, settings: LetterSettings): VisualLine {
+  const runs = cur.runs.map((r) => ({ ...r, x: round(r.x), dy: round(r.dy) }));
+  const pts: Pt[] = [];
   let inkTop = 0;
   let inkBottom = 0;
   for (const r of runs) {
-    if (r.metrics.ink) {
-      inkTop = Math.min(inkTop, r.metrics.ink.top);
-      inkBottom = Math.max(inkBottom, r.metrics.ink.bottom);
-    }
+    if (!r.metrics.ink) continue;
+    const placed = r.angle === 0 && !r.metrics.points ? null : placePoints(r.metrics.points ?? boxPoints(r.metrics.ink), r);
+    const b = placed ? boundsOf(placed) : placedBox(r.metrics.ink, undefined, r);
+    inkTop = Math.min(inkTop, b.top);
+    inkBottom = Math.max(inkBottom, b.bottom);
+    pts.push(...(placed ?? placePoints(boxPoints(r.metrics.ink), r)));
   }
   // Report line ink with the safety allowance, so page checks stay conservative.
-  const safe = _settings.inkSafety;
-  return { sourceLine, continuation: cur.continuation, runs, inkTop: Math.min(0, inkTop - safe), inkBottom: inkBottom + safe };
+  const safe = settings.inkSafety;
+  return {
+    sourceLine: cur.sourceLine,
+    continuation: cur.continuation,
+    runs,
+    inkTop: Math.min(0, inkTop - safe),
+    inkBottom: inkBottom + safe,
+    inkPoints: pts,
+    variation: { requestedOffset: cur.requestedOffset, startOffset: cur.appliedOffset, intervalDelta: cur.lv.intervalDelta },
+  };
 }
 
 function collectFallback(paragraphs: WrappedParagraph[]): FallbackDiagnostic[] {

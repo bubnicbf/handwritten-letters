@@ -72,7 +72,9 @@ export function renderPageSvg(page: Page, pageCount: number, settings: LetterSet
   const box = contentBox(settings);
   const out: string[] = [];
   out.push(`<?xml version="1.0" encoding="UTF-8"?>`);
-  out.push(pageSvgOpen(settings, ` data-page="${page.number}" data-pages="${pageCount}"`));
+  const v = settings.variation;
+  const variation = v.preset === "none" ? ` data-variation="none"` : ` data-variation="${escapeXml(v.preset)}" data-seed="${escapeXml(v.seed)}"`;
+  out.push(pageSvgOpen(settings, ` data-page="${page.number}" data-pages="${pageCount}"${variation}`));
   const title = options.title ? `${options.title} — page ${page.number} of ${pageCount}` : `Page ${page.number} of ${pageCount}`;
   out.push(`<title>${escapeXml(title)}</title>`);
   out.push(`<style>\n${letterCss(settings)}\n</style>`);
@@ -90,7 +92,11 @@ export function renderPageSvg(page: Page, pageCount: number, settings: LetterSet
     );
     for (const r of l.runs) {
       const frag = r.fragment ? ` data-fragment="${r.fragment.part}/${r.fragment.parts}"` : "";
-      out.push(wordElement(r.text, r.context, r.x, pl.baseline, ` data-column="${r.column}"${frag}`));
+      const y = pl.baseline + r.dy;
+      // Size, offset and rotation apply to the whole run (one shaped text element), so joins and ligatures stay intact.
+      const size = r.size !== settings.fontSize ? ` style="font-size: ${num(r.size)}px"` : "";
+      const rot = r.angle !== 0 ? ` transform="rotate(${num(r.angle)} ${num(r.x)} ${num(y)})"` : "";
+      out.push(wordElement(r.text, r.context, r.x, y, ` data-column="${r.column}"${frag}${size}${rot}`));
     }
     out.push(`</g>`);
   }
