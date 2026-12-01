@@ -11,6 +11,8 @@ import { fileURLToPath } from "node:url";
 import { after, before, describe, it } from "node:test";
 import { PNG } from "pngjs";
 import type { Browser, Page } from "playwright";
+import { auditInk, pageInk } from "../../src/letter/audit.js";
+import { boundsOf } from "../../src/letter/geometry.js";
 import { reconstructSource } from "../../src/letter/layout.js";
 import { renderLetter, renderLetterFile, verifyLetterPages } from "../../src/letter/render-letter.js";
 import { contentBox, PX_PER_PT, resolveLetterSettings, type LetterSettings, type LetterSettingsInput } from "../../src/letter/settings.js";
@@ -25,6 +27,7 @@ const sample = fileURLToPath(new URL("../fixtures/letter-sample.txt", import.met
 const longFixture = fileURLToPath(new URL("../fixtures/letter-long.txt", import.meta.url));
 const STRONG = 128;
 const natural = (seed: string, extra: LetterSettingsInput = {}): LetterSettingsInput => ({ ...extra, variation: { preset: "natural", seed } });
+const zero = (seed?: string): LetterSettingsInput => ({ variation: { preset: "zero", seed } });
 const big: LetterSettingsInput = { fontSize: 34, lineHeight: 50 };
 const sourceLines = (path: string) =>
   new Map(parseLetterText(readFileSync(path, "utf8")).flatMap((l) => (l.kind === "text" ? [[l.sourceLine, l.words.join(" ")] as const] : [])));
@@ -87,9 +90,10 @@ describe("Natural handwriting with Olicana Rough", () => {
       [sample, 1],
       [longFixture, 3],
     ] as const) {
-      for (const seed of ["1", "2", "3"]) {
+      for (const seed of ["zero", "1", "2", "3"]) {
         const out = join(mkdtempSync(join(tmpdir(), "letter-")), "v.svg");
-        const result = await renderLetterFile(path, out, natural(seed), { browser });
+        const result = await renderLetterFile(path, out, seed === "zero" ? zero() : natural(seed), { browser });
+        assert.deepEqual(result.inkAudit.problems, [], `seed ${seed}`);
         assert.ok(result.paths.length >= minPages);
         const box = contentBox(result.letter.settings);
         for (const v of result.verification!) {
@@ -101,8 +105,13 @@ describe("Natural handwriting with Olicana Rough", () => {
         const placed = result.pages.flatMap((p) => p.lines.map((l) => l.line));
         assert.deepEqual(reconstructSource([{ index: 0, kind: "body", blankBefore: 0, keepWithNext: false, lines: placed }]), sourceLines(path));
         const svg = readFileSync(result.paths[0]!, "utf8");
-        assert.match(svg, /data-variation="natural"/);
-        assert.match(svg, /transform="rotate\(/, "words are rotated");
+        if (seed === "zero") {
+          assert.match(svg, /data-variation="zero"/);
+          assert.doesNotMatch(svg, /rotate\(|style="font-size|data-seed/);
+        } else {
+          assert.match(svg, /data-variation="natural"/);
+          assert.match(svg, /transform="rotate\(/, "words are rotated");
+        }
       }
     }
   });
@@ -115,7 +124,38 @@ describe("Natural handwriting with Olicana Rough", () => {
     assert.deepEqual(a.svgs, b.svgs);
     assert.notDeepEqual(a.svgs, c.svgs);
     const none = await renderLetter(text, {}, { browser });
-    assert.doesNotMatch(none.svgs.join(""), /rotate\(|style="font-size/, "the unvaried mode adds no transforms or sizes");
+    assert.doesNotMatch(none.svgs.join(""), /rotate\(|style="font-size/, "zero variation adds no transforms or sizes");
+    // Zero variation ignores the seed and matches the layout with no ink checks at all.
+    const z1 = await renderLetter(readFileSync(longFixture, "utf8"), zero("1"), { browser });
+    const z2 = await renderLetter(readFileSync(longFixture, "utf8"), zero("42"), { browser });
+    assert.deepEqual(z2.svgs, z1.svgs);
+    const unchecked = await renderLetter(readFileSync(longFixture, "utf8"), { variation: { preset: "zero", minInkGap: null, lineClearance: null } }, { browser });
+    assert.deepEqual(unchecked.svgs, z1.svgs, "the established unvaried layout is unchanged");
+  });
+
+  it("computes each word's final ink where Chromium actually draws it (offset, size and rotation included)", async () => {
+    const r = await renderLetter(readFileSync(sample, "utf8"), natural("2", { fontSize: 24, lineHeight: 36 }), { browser });
+    const s = r.letter.settings;
+    const runs = r.pages[0]!.lines.flatMap((l) => l.line.runs.map((run) => ({ run, baseline: l.baseline })));
+    const svgIndex = new Map(runs.map((x, i) => [x.run, i]));
+    const picks = runs.filter((x, i) => i % 7 === 0 && x.run.metrics.ink).slice(0, 12);
+    assert.ok(picks.some((x) => x.run.angle !== 0) && picks.some((x) => x.run.size !== s.fontSize));
+    let worst = 0;
+    for (const { run, baseline } of picks) {
+      const rendered = inkProfile(await svgToPng(page, onlyWords(r.svgs[0]!, [svgIndex.get(run)!]), s));
+      const xs = [...rendered.rows.values()];
+      const ys = [...rendered.cols.values()];
+      const px = { left: Math.min(...xs.map((q) => q.left)), right: Math.max(...xs.map((q) => q.right)), top: Math.min(...ys.map((q) => q.top)), bottom: Math.max(...ys.map((q) => q.bottom)) };
+      const computed = boundsOf(pageInk(run, baseline)!);
+      for (const k of ["left", "right", "top", "bottom"] as const) {
+        const d = Math.abs(px[k] - computed[k]);
+        worst = Math.max(worst, d);
+        // One screen pixel (0.75pt) plus the 1pt sampling of the silhouette.
+        assert.ok(d <= 1.25, `“${run.text}” (${run.angle}°, ${run.size}pt) ${k}: rendered ${px[k].toFixed(2)} vs computed ${computed[k].toFixed(2)}`);
+      }
+    }
+    assert.deepEqual(auditInk(r.pages, s).problems, []);
+    assert.ok(worst <= 1.25);
   });
 
   it("keeps a right flourish near the margin inside it under tilt, drift and size changes", async () => {

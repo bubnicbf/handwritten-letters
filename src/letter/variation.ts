@@ -9,9 +9,14 @@
  * - line choices (start offset, baseline curve, interval change) are keyed by
  *   the line's identity (source line and wrap index), so a line keeps them
  *   when it moves to another page.
+ *
+ * Seeds are strings, compared exactly ("7" and "07" are different seeds).
+ * The zero-variation preset ignores the seed: none of its layers draw a random value.
  */
 
-export type PresetName = "none" | "natural";
+export type PresetName = "zero" | "natural";
+/** Accepted on input as another name for "zero". */
+export type PresetAlias = PresetName | "none";
 
 export interface VariationSettings {
   preset: PresetName;
@@ -42,9 +47,19 @@ export interface VariationSettings {
   lineClearance: number | null;
 }
 
-export const UNVARIED: VariationSettings = Object.freeze({
-  preset: "none",
-  seed: "1",
+/**
+ * Zero variation: every randomized layer is off (no start offset, drift, size,
+ * spacing, line-spacing or tilt changes), so the seed has no effect. The ink
+ * checks stay on. The minimum ink gap then equals each pair's own gap at the
+ * font's spacing, so no word moves. Line clearance is 0pt: adjacent lines get
+ * extra space only where their ink would actually overlap, so a letter whose
+ * lines do not collide keeps exactly the established unvaried layout (with
+ * the default settings Olicana Rough's lines come within about 0.4pt of each
+ * other but never overlap; Natural keeps a 1pt clearance).
+ */
+export const ZERO: VariationSettings = Object.freeze({
+  preset: "zero",
+  seed: "",
   lineStartOffset: 0,
   baselineDrift: 0,
   sizeVariation: 0,
@@ -53,9 +68,12 @@ export const UNVARIED: VariationSettings = Object.freeze({
   lineSpacing: 0,
   tilt: 0,
   tiltJitter: 0,
-  minInkGap: null,
-  lineClearance: null,
+  minInkGap: 1.5,
+  lineClearance: 0,
 }) as VariationSettings;
+
+/** @deprecated The zero-variation preset (kept as a name for older callers). */
+export const UNVARIED = ZERO;
 
 /** The Natural preset: its starting values, layer by layer. */
 export const NATURAL: VariationSettings = Object.freeze({
@@ -73,14 +91,53 @@ export const NATURAL: VariationSettings = Object.freeze({
   tiltJitter: 0.25, //   5. random part added to the baseline slope
 }) as VariationSettings;
 
-export const PRESETS: Record<PresetName, VariationSettings> = { none: UNVARIED, natural: NATURAL };
+export const PRESETS: Record<PresetName, VariationSettings> = { zero: ZERO, natural: NATURAL };
+/** The seed used when none is given. */
+export const DEFAULT_SEED = "1";
 
-export function resolveVariation(input: Partial<VariationSettings> | undefined): VariationSettings {
-  const base = PRESETS[input?.preset ?? "none"];
-  if (!base) throw new Error(`Unknown variation preset: ${input?.preset}`);
-  const out = { ...base, ...Object.fromEntries(Object.entries(input ?? {}).filter(([, v]) => v !== undefined)) } as VariationSettings;
-  out.seed = String(out.seed);
+export class VariationSettingsError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "VariationSettingsError";
+  }
+}
+
+export interface VariationInput extends Partial<Omit<VariationSettings, "preset" | "seed">> {
+  preset?: PresetAlias;
+  seed?: string | number;
+}
+
+/** Layers that draw random values; the zero preset forces all of them to 0. */
+const RANDOM_LAYERS = ["lineStartOffset", "baselineDrift", "sizeVariation", "sizeCorrelation", "wordSpacing", "lineSpacing", "tilt", "tiltJitter"] as const;
+
+/**
+ * Resolve a preset and overrides. Seeds: any non-empty string of up to 64
+ * characters after trimming (a number is used as its decimal string); the
+ * default is "1". In the zero preset the seed is cleared and every random
+ * layer is 0, so no seed can change the layout.
+ */
+export function resolveVariation(input: VariationInput | undefined): VariationSettings {
+  const name = input?.preset === "none" ? "zero" : (input?.preset ?? "zero");
+  const base = PRESETS[name as PresetName];
+  if (!base) throw new VariationSettingsError(`Unknown variation preset "${input?.preset}" (use natural or zero).`);
+  const overrides = Object.fromEntries(Object.entries(input ?? {}).filter(([k, v]) => v !== undefined && k !== "preset" && k !== "seed"));
+  const out = { ...base, ...overrides, preset: name } as VariationSettings;
+  if (name === "zero") {
+    for (const k of RANDOM_LAYERS) out[k] = 0;
+    out.seed = "";
+    return out;
+  }
+  out.seed = normaliseSeed(input?.seed);
   return out;
+}
+
+export function normaliseSeed(seed: string | number | undefined): string {
+  if (seed === undefined) return DEFAULT_SEED;
+  const s = String(seed).trim();
+  if (s.length === 0) throw new VariationSettingsError("The seed is empty; give any text or number, e.g. --seed 7.");
+  if ([...s].length > 64) throw new VariationSettingsError("The seed is longer than 64 characters.");
+  if (/[\u0000-\u001f\u007f]/.test(s)) throw new VariationSettingsError("The seed contains control characters.");
+  return s;
 }
 
 /** xmur3-style string hash → 32-bit, then one mulberry32 step → [0, 1). */

@@ -73,7 +73,7 @@ export function renderPageSvg(page: Page, pageCount: number, settings: LetterSet
   const out: string[] = [];
   out.push(`<?xml version="1.0" encoding="UTF-8"?>`);
   const v = settings.variation;
-  const variation = v.preset === "none" ? ` data-variation="none"` : ` data-variation="${escapeXml(v.preset)}" data-seed="${escapeXml(v.seed)}"`;
+  const variation = v.preset === "zero" ? ` data-variation="zero"` : ` data-variation="${escapeXml(v.preset)}" data-seed="${escapeXml(v.seed)}"`;
   out.push(pageSvgOpen(settings, ` data-page="${page.number}" data-pages="${pageCount}"${variation}`));
   const title = options.title ? `${options.title} — page ${page.number} of ${pageCount}` : `Page ${page.number} of ${pageCount}`;
   out.push(`<title>${escapeXml(title)}</title>`);

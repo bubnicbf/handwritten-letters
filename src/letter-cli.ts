@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 import { parseArgs } from "node:util";
+import { InkCollisionError } from "./letter/audit.js";
 import { FallbackGlyphError, GraphemeTooWideError } from "./letter/layout.js";
 import { PageTooShortError } from "./letter/paginate.js";
 import { defaultOutPath, renderLetterFile } from "./letter/render-letter.js";
 import { DEFAULT_LETTER_SETTINGS as D, LetterSettingsError, contentBox, parseLength, type LetterSettingsInput } from "./letter/settings.js";
 import { LetterTextError } from "./letter/text.js";
+import { DEFAULT_SEED, VariationSettingsError } from "./letter/variation.js";
 import { FontUnavailableError } from "./render/font-check.js";
 
 const box = contentBox(D);
@@ -16,10 +18,14 @@ A one-page letter is written to output/letters/<name>.svg; longer letters to
 <name>-p01.svg, <name>-p02.svg, … in page order.
 
 Handwriting variation:
-  --preset natural|none        Natural (default) varies line starts, baselines, word sizes,
-                               word spacing, line spacing and word angles; none is unvaried
-  --seed <value>               Seed for the Natural preset (default 1); the same input,
-                               settings, preset and seed give the same pages
+  --preset natural|zero        natural (default) varies line starts, baselines, word sizes,
+                               word spacing, line spacing and word angles; zero turns every
+                               randomized layer off (none is accepted for zero)
+  --zero-variation             Same as --preset zero
+  --seed <text>                Seed for natural: any text or number up to 64 characters,
+                               compared exactly ("7" and "07" differ). Default ${DEFAULT_SEED}.
+                               The same text, settings and seed give the same pages with the
+                               same font, Chromium and package versions. Ignored by zero.
 
 Lengths accept pt (default), in, px, mm or cm, e.g. 0.85in or 17pt.
   --out <file.svg>             Output path (numbered for multi-page letters)
@@ -51,17 +57,28 @@ const { values, positionals } = parseArgs({
     "line-height": { type: "string" },
     "paragraph-spacing": { type: "string" },
     "tab-size": { type: "string" },
-    preset: { type: "string", default: "natural" },
-    seed: { type: "string", default: "1" },
+    preset: { type: "string" },
+    "zero-variation": { type: "boolean", default: false },
+    seed: { type: "string" },
     guides: { type: "boolean", default: false },
     "no-verify": { type: "boolean", default: false },
     help: { type: "boolean", short: "h", default: false },
   },
 });
 
-if (values.help || positionals.length !== 1) {
+if (values.help) {
   console.log(USAGE);
-  process.exit(values.help ? 0 : 1);
+  process.exit(0);
+}
+if (positionals.length !== 1) {
+  console.error(
+    positionals.length === 0
+      ? "ERROR: Give one input text file.\n"
+      : `ERROR: Expected one input file but got ${positionals.length} arguments: ${positionals.map((p) => JSON.stringify(p)).join(" ")}.\n` +
+          `(A trailing "# comment" on the command line is passed as arguments in zsh unless interactive comments are on.)\n`,
+  );
+  console.log(USAGE);
+  process.exit(1);
 }
 
 const len = (v: string | undefined) => (v === undefined ? undefined : parseLength(v));
@@ -69,8 +86,11 @@ const len = (v: string | undefined) => (v === undefined ? undefined : parseLengt
 try {
   const input = positionals[0]!;
   const all = len(values.margin);
-  const preset = values.preset;
-  if (preset !== "natural" && preset !== "none") throw new LetterSettingsError(`Unknown preset "${preset}" (use natural or none).`);
+  if (values["zero-variation"] && values.preset !== undefined && values.preset !== "zero" && values.preset !== "none") {
+    throw new LetterSettingsError(`--zero-variation conflicts with --preset ${values.preset}.`);
+  }
+  const preset = values["zero-variation"] ? "zero" : (values.preset ?? "natural");
+  if (preset !== "natural" && preset !== "zero" && preset !== "none") throw new LetterSettingsError(`Unknown preset "${preset}" (use natural or zero).`);
   const settings: LetterSettingsInput = {
     contentWidth: len(values.width),
     page: { width: len(values["page-width"]), height: len(values["page-height"]) },
@@ -104,10 +124,20 @@ try {
     `  ${s.page.width}×${s.page.height}pt pages, content area ${b.width.toFixed(1)}×${b.height.toFixed(1)}pt, ` +
       `${s.fontSize}pt type on ${s.lineHeight}pt baselines; ${runs} text runs.`,
   );
-  console.log(
-    s.variation.preset === "none" ? "  Variation: none (unvaried)." : `  Variation: ${s.variation.preset}, seed ${s.variation.seed}.`,
-  );
+  if (s.variation.preset === "zero") {
+    console.log(`  Variation: zero (every randomized layer off${values.seed !== undefined ? "; the seed is ignored" : ""}).`);
+    console.log(`  Reproduce with: --preset zero`);
+  } else {
+    console.log(`  Variation: ${s.variation.preset}, seed ${JSON.stringify(s.variation.seed)}${values.seed === undefined ? " (default)" : ""}.`);
+    console.log(`  Reproduce with: --preset ${s.variation.preset} --seed ${shellQuote(s.variation.seed)}`);
+  }
   for (const n of result.notes) console.log(`  page ${n.page}: ${n.rule.replace(/-/g, " ")} rule applied to paragraph ${n.paragraph + 1}`);
+  const a = result.inkAudit;
+  const pt = (n: number) => (Number.isFinite(n) ? `${n.toFixed(2)}pt` : "n/a");
+  console.log(
+    `  Final ink check: ${a.runs} runs, ${a.neighbourPairs} neighbouring pairs, ${a.linePairs} adjacent line pairs and all four margins clear ` +
+      `(closest margin ${pt(a.closestMargin)}, closest lines ${pt(a.closestLines)}).`,
+  );
   if (result.letter.crowding.length) {
     console.log(`  ${result.letter.crowding.length} neighbouring word pairs have overlapping ink boxes (flourishes reaching under the next word).`);
   }
@@ -128,11 +158,17 @@ try {
     err instanceof GraphemeTooWideError ||
     err instanceof PageTooShortError ||
     err instanceof LetterTextError ||
-    err instanceof LetterSettingsError
+    err instanceof LetterSettingsError ||
+    err instanceof VariationSettingsError ||
+    err instanceof InkCollisionError
   ) {
     console.error(`\nERROR: ${err.message}\n`);
     process.exit(2);
   }
   console.error(err);
   process.exit(1);
+}
+
+function shellQuote(v: string): string {
+  return /^[A-Za-z0-9._:+-]+$/.test(v) ? v : `'${v.replace(/'/g, `'\\''`)}'`;
 }

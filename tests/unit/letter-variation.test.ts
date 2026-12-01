@@ -7,7 +7,7 @@ import { paginate } from "../../src/letter/paginate.js";
 import { contentBox, type LetterSettingsInput } from "../../src/letter/settings.js";
 import { renderPageSvg } from "../../src/letter/svg.js";
 import { parseLetterText } from "../../src/letter/text.js";
-import { NATURAL, UNVARIED, random01, wordSizes, type VariationSettings } from "../../src/letter/variation.js";
+import { NATURAL, ZERO, random01, wordSizes, type VariationSettings } from "../../src/letter/variation.js";
 import { FakeMeasurer } from "../helpers/fake-measurer.js";
 
 const long = readFileSync(new URL("../fixtures/letter-long.txt", import.meta.url), "utf8");
@@ -20,9 +20,9 @@ const svgs = (l: WrappedLetter) => {
   const { pages } = paginate(l);
   return pages.map((p) => renderPageSvg(p, pages.length, l.settings));
 };
-/** Only one layer switched on (and nothing random unless given). */
+/** Only one layer switched on (nothing random and no ink checks unless given). */
 const only = (layer: Partial<VariationSettings>): LetterSettingsInput => ({
-  variation: { ...UNVARIED, preset: "natural", seed: "1", ...layer },
+  variation: { ...ZERO, preset: "natural", seed: "1", minInkGap: null, lineClearance: null, ...layer },
 });
 
 describe("Natural preset: seeds and the unvaried mode", () => {

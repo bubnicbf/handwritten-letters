@@ -1,6 +1,6 @@
 import { OLICANA_ROUGH, type InstalledFace } from "../specimen/config.js";
 import { CONTROLLED_BASELINE, type FeatureState } from "../specimen/features.js";
-import { UNVARIED, resolveVariation, type VariationSettings } from "./variation.js";
+import { ZERO, resolveVariation, type VariationInput, type VariationSettings } from "./variation.js";
 
 /**
  * All lengths are typographic points (1/72 in). In the SVG, one user unit is
@@ -45,14 +45,14 @@ export interface LetterSettings {
    * from the drawn SVG (same positions), for the regression test.
    */
   shapingContext: boolean;
-  /** Handwriting variation: the unvaried mode ("none") or the Natural preset, with its seed. */
+  /** Handwriting variation: zero variation (the default) or the Natural preset with its seed. */
   variation: VariationSettings;
 }
 
 export interface LetterSettingsInput extends Partial<Omit<LetterSettings, "margins" | "page" | "variation">> {
   margins?: Partial<Margins>;
-  /** e.g. { preset: "natural", seed: "7" }; individual values may be overridden. */
-  variation?: Partial<VariationSettings>;
+  /** e.g. { preset: "natural", seed: "7" } or { preset: "zero" }; individual values may be overridden. */
+  variation?: VariationInput;
   page?: Partial<PageSize>;
   /**
    * Shortcut that keeps the left margin and sets the content width; the right
@@ -79,7 +79,7 @@ export const DEFAULT_LETTER_SETTINGS: LetterSettings = Object.freeze({
   features: Object.freeze({ ...CONTROLLED_BASELINE, liga: 1, calt: 1 }),
   face: OLICANA_ROUGH,
   shapingContext: true,
-  variation: UNVARIED,
+  variation: ZERO,
 }) as LetterSettings;
 
 export class LetterSettingsError extends Error {

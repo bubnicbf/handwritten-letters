@@ -61,6 +61,13 @@ export interface RunVariation {
   gapBeforeFactor: number;
   /** Extra points added to the gap before this run to keep the minimum ink gap. */
   inkGapAdded: number;
+  /**
+   * Smallest allowed gap between the previous run's ink and this run's ink,
+   * in points: the minimum ink gap or the pair's own gap at the font's
+   * spacing, whichever is smaller. Null for a line's first run or with the
+   * ink-gap check off.
+   */
+  requiredInkGap: number | null;
   /** True when tilt and spacing variation were dropped so the run fits its line. */
   reduced: boolean;
 }
@@ -329,6 +336,23 @@ class LineBuilder {
   }
 }
 
+/**
+ * Gap between two neighbouring runs' ink as the font sets them: upright, on
+ * one flat baseline, the second starting at the first one's advance plus its
+ * measured gap (the context space). Infinity if they share no ink row.
+ */
+export function ownInkGap(prev: RunMetrics, next: readonly RunMetrics[]): number {
+  if (!prev.ink) return Infinity;
+  const a = prev.points ?? boxPoints(prev.ink);
+  const x = prev.advance + prev.gap;
+  let gap = Infinity;
+  for (const m of next) {
+    if (!m.ink) continue;
+    gap = Math.min(gap, horizontalGap(a, placePoints(m.points ?? boxPoints(m.ink), { x, dy: 0, angle: 0 })));
+  }
+  return gap;
+}
+
 /** Final ink box of a run variant at a placement, with the ink safety allowance. */
 function inkAt(m: RunMetrics, p: Placement, safe: number): { left: number; right: number; top: number; bottom: number } | null {
   if (!m.ink) return null;
@@ -386,6 +410,7 @@ async function wrapLine(
     let x = prev.x + prev.metrics.advance + prev.metrics.gap * factor;
     let pose = cur.pose(x, jitter, reduced);
     let added = 0;
+    let required: number | null = null;
     if (v.minInkGap !== null && prev.metrics.ink) {
       const prevPts = placePoints(prev.metrics.points ?? boxPoints(prev.metrics.ink), prev);
       const inkGapAt = (px: number, pp: { dy: number; angle: number }) => {
@@ -396,28 +421,29 @@ async function wrapLine(
         }
         return gap;
       };
-      // The minimum is 1.5pt (minInkGap) or the pair's gap at the font's own spacing, whichever is
-      // smaller: variation may not make a pair tighter than that, but pairs the font sets close
+      // The minimum is 1.5pt (minInkGap) or the pair's own gap as the font sets it (both words
+      // upright on a flat baseline at the measured spacing), whichever is smaller. Variation (size,
+      // spacing, drift or tilt) may not make a pair tighter than that, but pairs the font sets close
       // (a flourish reaching toward the next word) are not forced apart.
-      const nominalX = prev.x + prev.metrics.advance + prev.metrics.gap;
-      const required = Math.min(v.minInkGap, inkGapAt(nominalX, cur.pose(nominalX, jitter, reduced)));
+      const req = Math.min(v.minInkGap, ownInkGap(prev.metrics, variants));
+      required = Number.isFinite(req) ? round(req) - 0.001 : null; // rounded down so the stored value never exceeds what was achieved
       for (let iter = 0; iter < 4; iter++) {
         const gap = inkGapAt(x, pose);
-        const need = required - gap;
+        const need = req - gap;
         if (need <= EPS) break;
         x += need;
         added += need;
         pose = cur.pose(x, jitter, reduced);
       }
     }
-    return { p: { x, ...pose }, added, factor };
+    return { p: { x, ...pose }, added, factor, required };
   };
 
   for (let i = 0; i < words.length; i++) {
     const w = words[i]!;
     const ctx = w.context;
     const variants = variantsOf(w, ctx);
-    const placeRun = (p: Placement, added: number, reduced: boolean, before = 1) => {
+    const placeRun = (p: Placement, added: number, reduced: boolean, before = 1, required: number | null = null) => {
       cur.runs.push({
         text: w.text,
         context: ctx,
@@ -426,7 +452,7 @@ async function wrapLine(
         dy: p.dy,
         angle: p.angle,
         metrics: cache.get(w.text, ctx, w.size),
-        variation: { sizeFactor: round(w.size / settings.fontSize), gapFactor: w.gapFactor, gapBeforeFactor: before, inkGapAdded: round(added), reduced },
+        variation: { sizeFactor: round(w.size / settings.fontSize), gapFactor: w.gapFactor, gapBeforeFactor: before, inkGapAdded: round(added), requiredInkGap: required, reduced },
         sourceLine: line.sourceLine,
         column: w.column,
       });
@@ -436,13 +462,13 @@ async function wrapLine(
     if (prev) {
       const full = nextPlacement(prev, variants, w.tiltJitter, false);
       if (fitsRight(variants, full.p)) {
-        placeRun(full.p, full.added, false, full.factor);
+        placeRun(full.p, full.added, false, full.factor, full.required);
         continue;
       }
       // Reduce the transform (no tilt, no widened gap) before giving up on this line.
       const reduced = nextPlacement(prev, variants, w.tiltJitter, true);
       if ((reduced.p.angle !== full.p.angle || reduced.factor !== full.factor) && fitsRight(variants, reduced.p)) {
-        placeRun(reduced.p, reduced.added, true, reduced.factor);
+        placeRun(reduced.p, reduced.added, true, reduced.factor, reduced.required);
         continue;
       }
       finish();
@@ -475,7 +501,7 @@ async function wrapLine(
         dy: p.dy,
         angle: 0,
         metrics: cache.get(f.text, fctx, w.size),
-        variation: { sizeFactor: round(w.size / settings.fontSize), gapFactor: w.gapFactor, gapBeforeFactor: 1, inkGapAdded: 0, reduced: true },
+        variation: { sizeFactor: round(w.size / settings.fontSize), gapFactor: w.gapFactor, gapBeforeFactor: 1, inkGapAdded: 0, requiredInkGap: null, reduced: true },
         sourceLine: line.sourceLine,
         column: w.column + f.offset,
         fragment: { part: k + 1, parts: fragments.length },

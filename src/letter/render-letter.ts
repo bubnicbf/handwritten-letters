@@ -5,6 +5,7 @@ import type { Browser } from "playwright";
 import { launchChromium, openPage, waitForFonts } from "../render/browser.js";
 import { verifyRenderedFace, type NodeFontReport } from "../render/font-check.js";
 import { inkBounds } from "../render/ink.js";
+import { auditInk, InkCollisionError, type InkAudit } from "./audit.js";
 import { wrapLetter, type InkBox, type Measurer, type WrappedLetter } from "./layout.js";
 import { ChromiumMeasurer } from "./measure-chromium.js";
 import { paginate, type Page, type PaginationNote } from "./paginate.js";
@@ -24,6 +25,8 @@ export interface RenderedLetter {
   notes: PaginationNote[];
   /** One complete SVG document per page, in order. */
   svgs: string[];
+  /** Final ink check of the paginated geometry (margins, neighbours, adjacent lines). */
+  inkAudit: InkAudit;
 }
 
 /** Text in, paginated SVG pages out, measured with the installed face in local Chromium. */
@@ -36,8 +39,10 @@ export async function renderLetter(
   const build = async (measurer: Measurer) => {
     const letter = await wrapLetter(text, settings, measurer);
     const { pages, notes } = paginate(letter);
+    const inkAudit = auditInk(pages, letter.settings);
+    if (inkAudit.problems.length) throw new InkCollisionError(inkAudit);
     const svgs = pages.map((p) => renderPageSvg(p, pages.length, settings, options));
-    return { letter, pages, notes, svgs };
+    return { letter, pages, notes, svgs, inkAudit };
   };
   if (options.measurer) return build(options.measurer);
   const browser = options.browser ?? (await launchChromium());

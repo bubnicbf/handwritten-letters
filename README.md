@@ -9,11 +9,16 @@ Chromium actually draws:
 
 ```sh
 npm install
-npm run setup:chromium        # once
-npm run letter -- specimen.txt            # -> output/letters/specimen.svg, or specimen-p01.svg, -p02.svg, …
-npm run letter -- specimen.txt --guides   # show the 0.85in margins
-npm run letter -- specimen.txt --seed 7   # Natural handwriting variation, another seed
-npm run letter -- specimen.txt --preset none   # no variation
+# once
+npm run setup:chromium
+# -> output/letters/specimen.svg, or specimen-p01.svg, -p02.svg, …
+npm run letter -- specimen.txt
+# show the 0.85in margins
+npm run letter -- specimen.txt --guides
+# Natural handwriting variation, another seed
+npm run letter -- specimen.txt --seed 7
+# zero variation (seed ignored)
+npm run letter -- specimen.txt --preset zero
 ```
 
 Defaults: US Letter portrait, 0.85in margins, 17pt type on 25pt baselines, and
@@ -22,7 +27,11 @@ lines of a paragraph on each side of a break where possible, and keep a
 sign-off with its signature. Long URLs wrap without inserting anything.
 Characters the face lacks are reported with their line and column. The
 Natural preset (default, seed 1) adds small seeded variation: line starts,
-baseline drift, word size, spacing, line spacing and word angle. See
+baseline drift, word size, spacing, line spacing and word angle. The same
+text, settings and seed reproduce the same pages, and the command prints the
+seed to reuse. `--preset zero` turns every randomized layer off. A final ink
+check confirms that no word crosses a margin or collides with its neighbours
+or the line above. See
 [docs/letter-layout.md](docs/letter-layout.md) for the rules, options and
 diagnostics.
 
@@ -36,8 +45,10 @@ repo or embedded in the PDF.
 
 ```sh
 npm install
-npm run setup:chromium   # once
-npm run specimen         # -> output/specimen/olicana-opentype-specimen.pdf
+# once
+npm run setup:chromium
+# -> output/specimen/olicana-opentype-specimen.pdf
+npm run specimen
 npm test
 ```
 
