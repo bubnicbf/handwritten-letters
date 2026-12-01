@@ -69,8 +69,8 @@ export const PX_PER_PT = 96 / 72;
 export const DEFAULT_LETTER_SETTINGS: LetterSettings = Object.freeze({
   page: Object.freeze({ width: 612, height: 792 }),
   margins: Object.freeze({ top: 61.2, right: 61.2, bottom: 61.2, left: 61.2 }),
-  fontSize: 17,
-  lineHeight: 25,
+  fontSize: 25,
+  lineHeight: 20,
   paragraphSpacing: 12.5,
   tabSize: 4,
   inkSafety: 0.5,
