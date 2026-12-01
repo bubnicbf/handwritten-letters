@@ -24,7 +24,7 @@ export class FontUnavailableError extends Error {
   ) {
     super(
       `Chromium could not render the installed face "${face.fullName}" (PostScript "${face.postScriptName}"). ` +
-        `${detail} Refusing to produce a specimen with a fallback font. ` +
+        `${detail} Refusing to render with a fallback font. ` +
         `Check that the font is installed for this user (macOS Font Book) and that Chromium can see it.`,
     );
     this.name = "FontUnavailableError";
@@ -40,11 +40,27 @@ export function isInstalledFace(font: PlatformFontUsage, face: InstalledFace): b
  * (DevTools `CSS.getPlatformFontsForNode`). Throws FontUnavailableError unless
  * every glyph of every specimen line came from the installed face.
  */
-export async function verifyRenderedFace(page: Page, face: InstalledFace): Promise<NodeFontReport[]> {
+export interface VerifyFaceOptions {
+  /** CSS family that the page maps to the installed face via local(). */
+  family?: string;
+  /** Elements whose rendered fonts are checked. */
+  selector?: string;
+  /** Wording used in error messages ("specimen text", "letter text"). */
+  what?: string;
+}
+
+export async function verifyRenderedFace(
+  page: Page,
+  face: InstalledFace,
+  options: VerifyFaceOptions = {},
+): Promise<NodeFontReport[]> {
+  const family = options.family ?? SPECIMEN_FAMILY;
+  const selector = options.selector ?? "[data-specimen-text] .line";
+  const what = options.what ?? "specimen text";
   const faceStatus = await page.evaluate((family) => {
     const faces = [...document.fonts].filter((f) => f.family.replace(/^["']|["']$/g, "") === family);
     return faces.map((f) => f.status);
-  }, SPECIMEN_FAMILY);
+  }, family);
   if (!faceStatus.includes("loaded")) {
     throw new FontUnavailableError(
       face,
@@ -59,9 +75,9 @@ export async function verifyRenderedFace(page: Page, face: InstalledFace): Promi
     const { root } = await cdp.send("DOM.getDocument", { depth: -1 });
     const { nodeIds } = await cdp.send("DOM.querySelectorAll", {
       nodeId: root.nodeId,
-      selector: "[data-specimen-text] .line",
+      selector,
     });
-    if (nodeIds.length === 0) throw new Error("No specimen text found on the page.");
+    if (nodeIds.length === 0) throw new Error(`No ${what} found on the page (${selector}).`);
 
     const report: NodeFontReport[] = [];
     for (const nodeId of nodeIds) {
@@ -73,7 +89,7 @@ export async function verifyRenderedFace(page: Page, face: InstalledFace): Promi
         objectId,
         returnByValue: true,
         functionDeclaration:
-          "function () { return { caseId: this.closest('[data-case]').dataset.case, line: Number(this.dataset.line), text: this.textContent }; }",
+          "function () { const c = this.closest('[data-case]'); return { caseId: c ? c.dataset.case : (this.getAttribute('data-label') || ''), line: Number(this.dataset.line || 0), text: this.textContent }; }",
       });
       const info = result.value as { caseId: string; line: number; text: string };
       report.push({ ...info, fonts: fonts as PlatformFontUsage[] });
@@ -85,7 +101,7 @@ export async function verifyRenderedFace(page: Page, face: InstalledFace): Promi
         .slice(0, 4)
         .map((r) => `${r.caseId} line ${r.line}: ${r.fonts.map((f) => `${f.familyName} (${f.glyphCount})`).join(", ") || "no fonts"}`)
         .join("; ");
-      throw new FontUnavailableError(face, `Chromium drew specimen text with other fonts: ${sample}.`, report);
+      throw new FontUnavailableError(face, `Chromium drew ${what} with other fonts: ${sample}.`, report);
     }
     return report;
   } finally {

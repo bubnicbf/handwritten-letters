@@ -27,7 +27,7 @@ describe("missing installed face", () => {
     await assert.rejects(generateSpecimen({ outDir, face: MISSING, browser }), (err: unknown) => {
       assert.ok(err instanceof FontUnavailableError);
       assert.match(err.message, /could not render the installed face "Olicana Rough Missing Test Face"/);
-      assert.match(err.message, /Refusing to produce a specimen with a fallback font/);
+      assert.match(err.message, /Refusing to render with a fallback font/);
       return true;
     });
     assert.equal(existsSync(join(outDir, PDF_NAME)), false);

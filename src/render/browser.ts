@@ -19,8 +19,19 @@ export async function launchChromium(): Promise<Browser> {
 
 /** A page sized to one US Letter sheet, rendered at print resolution. */
 export async function openLetterPage(browser: Browser, scale = PRINT_DPI / 96): Promise<Page> {
+  return openPage(browser, { width: PAGE.widthPx, height: PAGE.heightPx, scale });
+}
+
+/**
+ * A light-mode page with no network access (only data:, about:blank and
+ * local file: URLs load), at the given CSS size and device scale.
+ */
+export async function openPage(
+  browser: Browser,
+  { width, height, scale = 1 }: { width: number; height: number; scale?: number },
+): Promise<Page> {
   const context = await browser.newContext({
-    viewport: { width: PAGE.widthPx, height: PAGE.heightPx },
+    viewport: { width: Math.ceil(width), height: Math.ceil(height) },
     deviceScaleFactor: scale,
     colorScheme: "light",
     reducedMotion: "reduce",
@@ -28,17 +39,21 @@ export async function openLetterPage(browser: Browser, scale = PRINT_DPI / 96): 
   // tsx/esbuild wraps named helpers in page functions with __name(); give the
   // page a no-op so functions passed to page.evaluate() run unchanged.
   await context.addInitScript({ content: "globalThis.__name = globalThis.__name || ((fn) => fn);" });
-  // The specimen is static and self-contained: refuse any network request.
+  // Pages are static and self-contained: refuse any network request.
   await context.route("**/*", (route) => {
     const url = route.request().url();
-    return url.startsWith("data:") || url === "about:blank" ? route.continue() : route.abort();
+    return url.startsWith("data:") || url.startsWith("file:") || url === "about:blank" ? route.continue() : route.abort();
   });
   return context.newPage();
 }
 
 export async function loadHtml(page: Page, html: string): Promise<void> {
   await page.setContent(html, { waitUntil: "load" });
-  // Ask for the face explicitly, then wait until every font request settles.
+  await waitForFonts(page);
+}
+
+/** Ask for every declared face explicitly, then wait until all font requests settle. */
+export async function waitForFonts(page: Page): Promise<void> {
   await page.evaluate(async () => {
     await Promise.allSettled([...document.fonts].map((f) => f.load()));
     await document.fonts.ready;

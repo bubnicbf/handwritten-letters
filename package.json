@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "specimen": "tsx src/generate-specimen.ts",
+    "letter": "tsx src/letter-cli.ts",
     "test": "node --import tsx --test --test-concurrency=1 \"tests/**/*.test.ts\"",
     "test:unit": "node --import tsx --test \"tests/unit/*.test.ts\"",
     "typecheck": "tsc --noEmit",
