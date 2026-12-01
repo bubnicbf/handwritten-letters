@@ -1,14 +1,15 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Browser } from "playwright";
 import { launchChromium, openPage, waitForFonts } from "../render/browser.js";
 import { verifyRenderedFace, type NodeFontReport } from "../render/font-check.js";
 import { inkBounds } from "../render/ink.js";
-import { layoutLetter, type InkBox, type LetterLayout, type Measurer } from "./layout.js";
+import { wrapLetter, type InkBox, type Measurer, type WrappedLetter } from "./layout.js";
 import { ChromiumMeasurer } from "./measure-chromium.js";
-import { resolveLetterSettings, type LetterSettingsInput } from "./settings.js";
-import { LETTER_FAMILY, renderLetterSvg, type SvgOptions } from "./svg.js";
+import { paginate, type Page, type PaginationNote } from "./paginate.js";
+import { contentBox, PX_PER_PT, resolveLetterSettings, type LetterSettingsInput } from "./settings.js";
+import { LETTER_FAMILY, renderPageSvg, type SvgOptions } from "./svg.js";
 import { decodeUtf8 } from "./text.js";
 
 export interface RenderLetterOptions extends SvgOptions {
@@ -18,27 +19,32 @@ export interface RenderLetterOptions extends SvgOptions {
 }
 
 export interface RenderedLetter {
-  layout: LetterLayout;
-  svg: string;
+  letter: WrappedLetter;
+  pages: Page[];
+  notes: PaginationNote[];
+  /** One complete SVG document per page, in order. */
+  svgs: string[];
 }
 
-/** Text in, SVG out, measured with the installed face in local Chromium. */
+/** Text in, paginated SVG pages out, measured with the installed face in local Chromium. */
 export async function renderLetter(
   text: string,
   settingsInput: LetterSettingsInput = {},
   options: RenderLetterOptions = {},
 ): Promise<RenderedLetter> {
   const settings = resolveLetterSettings(settingsInput);
-  if (options.measurer) {
-    const layout = await layoutLetter(text, settings, options.measurer);
-    return { layout, svg: renderLetterSvg(layout, options) };
-  }
+  const build = async (measurer: Measurer) => {
+    const letter = await wrapLetter(text, settings, measurer);
+    const { pages, notes } = paginate(letter);
+    const svgs = pages.map((p) => renderPageSvg(p, pages.length, settings, options));
+    return { letter, pages, notes, svgs };
+  };
+  if (options.measurer) return build(options.measurer);
   const browser = options.browser ?? (await launchChromium());
   try {
     const measurer = await ChromiumMeasurer.open(browser, settings);
     try {
-      const layout = await layoutLetter(text, settings, measurer);
-      return { layout, svg: renderLetterSvg(layout, options) };
+      return await build(measurer);
     } finally {
       await measurer.close();
     }
@@ -47,61 +53,115 @@ export async function renderLetter(
   }
 }
 
-export interface SvgVerification {
+export interface PageVerification {
+  path: string;
   fonts: NodeFontReport[];
-  /** Ink of the whole drawing in SVG px (guides hidden). */
+  /** Ink of the whole page in points (guides hidden). */
   ink: InkBox | null;
-  problems: string[];
+  /** Rendered size of the page in CSS px (96 per inch). */
+  cssSize: { width: number; height: number };
   wordCount: number;
+  problems: string[];
 }
 
 /**
- * Open the SVG file itself in Chromium (as a user would), confirm the
- * installed face drew every word, and check that the visible ink stays inside
- * the left and right margins and inside the canvas.
+ * Open each SVG page file in Chromium, as a user would, and check: the page
+ * renders at its physical size, the installed face drew every run, and all
+ * visible ink stays inside the content area (the margins).
  */
-export async function verifyLetterSvg(browser: Browser, svgPath: string, layout: LetterLayout): Promise<SvgVerification> {
+export async function verifyLetterPages(browser: Browser, paths: readonly string[], rendered: RenderedLetter): Promise<PageVerification[]> {
+  const s = rendered.letter.settings;
+  const box = contentBox(s);
   const scale = 2;
-  const page = await openPage(browser, { width: layout.width, height: layout.height, scale });
-  try {
-    await page.goto(pathToFileURL(resolve(svgPath)).href, { waitUntil: "load" });
-    await waitForFonts(page);
-    const wordCount = await page.locator("text.word").count();
-    const fonts = wordCount
-      ? await verifyRenderedFace(page, layout.settings.face, { family: LETTER_FAMILY, selector: "text.word", what: "letter text" })
-      : [];
-    // Guides are not ink: hide them before measuring.
-    await page.evaluate(() => document.querySelectorAll(".guides").forEach((g) => g.setAttribute("display", "none")));
-    const png = await page.screenshot({ scale: "device", animations: "disabled" });
-    const box = inkBounds(png, scale);
-    const ink = box && { left: box.x, right: box.x + box.width, top: box.y, bottom: box.y + box.height };
-    const problems: string[] = [];
-    const s = layout.settings;
-    const tol = 0.5;
-    if (ink) {
-      if (ink.left < s.margins.left - tol) problems.push(`Ink crosses the left margin by ${(s.margins.left - ink.left).toFixed(1)}px.`);
-      const right = s.margins.left + s.contentWidth;
-      if (ink.right > right + tol) problems.push(`Ink crosses the right margin by ${(ink.right - right).toFixed(1)}px.`);
-      if (ink.top <= 0 || ink.bottom >= layout.height) problems.push("Ink touches the top or bottom edge of the SVG.");
+  const results: PageVerification[] = [];
+  for (const [i, path] of paths.entries()) {
+    const page = await openPage(browser, { width: s.page.width * PX_PER_PT, height: s.page.height * PX_PER_PT, scale });
+    try {
+      await page.goto(pathToFileURL(resolve(path)).href, { waitUntil: "load" });
+      await waitForFonts(page);
+      const cssSize = await page.evaluate(() => {
+        const r = document.documentElement.getBoundingClientRect();
+        return { width: r.width, height: r.height };
+      });
+      const wordCount = await page.locator("text.word").count();
+      const fonts = wordCount
+        ? await verifyRenderedFace(page, s.face, { family: LETTER_FAMILY, selector: "text.word", what: "letter text" })
+        : [];
+      // Guides are not ink: hide them before measuring.
+      await page.evaluate(() => document.querySelectorAll(".guides").forEach((g) => g.setAttribute("display", "none")));
+      const png = await page.screenshot({ scale: "device", animations: "disabled" });
+      const px = inkBounds(png, scale);
+      const ink = px && {
+        left: px.x / PX_PER_PT,
+        right: (px.x + px.width) / PX_PER_PT,
+        top: px.y / PX_PER_PT,
+        bottom: (px.y + px.height) / PX_PER_PT,
+      };
+      const problems: string[] = [];
+      const tol = 0.5;
+      const expectW = s.page.width * PX_PER_PT;
+      const expectH = s.page.height * PX_PER_PT;
+      if (Math.abs(cssSize.width - expectW) > 0.01 || Math.abs(cssSize.height - expectH) > 0.01) {
+        problems.push(`Page renders at ${cssSize.width}×${cssSize.height} CSS px, expected ${expectW}×${expectH}.`);
+      }
+      if (ink) {
+        if (ink.left < box.left - tol) problems.push(`Ink crosses the left margin by ${(box.left - ink.left).toFixed(2)}pt.`);
+        if (ink.right > box.right + tol) problems.push(`Ink crosses the right margin by ${(ink.right - box.right).toFixed(2)}pt.`);
+        if (ink.top < box.top - tol) problems.push(`Ink crosses the top margin by ${(box.top - ink.top).toFixed(2)}pt.`);
+        if (ink.bottom > box.bottom + tol) problems.push(`Ink crosses the bottom margin by ${(ink.bottom - box.bottom).toFixed(2)}pt.`);
+      }
+      const expected = rendered.pages[i]!.lines.reduce((n, l) => n + l.line.runs.length, 0);
+      if (wordCount !== expected) problems.push(`SVG has ${wordCount} runs; the layout has ${expected}.`);
+      results.push({ path, fonts, ink, cssSize, wordCount, problems: problems.map((p) => `page ${i + 1}: ${p}`) });
+    } finally {
+      await page.context().close();
     }
-    const expected = layout.lines.reduce((n, l) => n + l.words.length, 0);
-    if (wordCount !== expected) problems.push(`SVG has ${wordCount} words; the layout has ${expected}.`);
-    return { fonts, ink, problems, wordCount };
-  } finally {
-    await page.context().close();
   }
+  return results;
 }
 
 export interface LetterFileResult extends RenderedLetter {
-  outPath: string;
-  verification?: SvgVerification;
+  paths: string[];
+  removed: string[];
+  verification?: PageVerification[];
 }
 
 export function defaultOutPath(inputPath: string): string {
   return join("output", "letters", `${basename(inputPath, extname(inputPath))}.svg`);
 }
 
-/** Read a UTF-8 text file, lay it out, write the SVG and (optionally) verify it. */
+/**
+ * Output names: a one-page letter is written to `<out>.svg`; a longer one to
+ * `<out>-p01.svg`, `<out>-p02.svg`, … (two digits, more past 99 pages).
+ */
+export function pagePaths(outPath: string, pageCount: number): string[] {
+  if (pageCount === 0) return [];
+  if (pageCount === 1) return [outPath];
+  const base = outPath.replace(/\.svg$/i, "");
+  const width = Math.max(2, String(pageCount).length);
+  return Array.from({ length: pageCount }, (_, i) => `${base}-p${String(i + 1).padStart(width, "0")}.svg`);
+}
+
+/** Numbered pages from an earlier, longer run of the same output name. */
+async function stalePages(outPath: string, keep: readonly string[]): Promise<string[]> {
+  const dir = dirname(outPath);
+  const base = basename(outPath).replace(/\.svg$/i, "");
+  const pattern = new RegExp(`^${base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}-p\\d{2,}\\.svg$`);
+  let names: string[] = [];
+  try {
+    names = await readdir(dir);
+  } catch {
+    return [];
+  }
+  const keepNames = new Set(keep.map((p) => basename(p)));
+  return names.filter((n) => pattern.test(n) && !keepNames.has(n)).map((n) => join(dir, n));
+}
+
+/**
+ * Read a UTF-8 text file, lay it out, paginate it and write the SVG pages.
+ * Nothing is written if layout fails (missing face, fallback glyphs, a
+ * grapheme or line that cannot fit).
+ */
 export async function renderLetterFile(
   inputPath: string,
   outPath: string = defaultOutPath(inputPath),
@@ -112,10 +172,13 @@ export async function renderLetterFile(
   const browser = options.browser ?? (await launchChromium());
   try {
     const rendered = await renderLetter(text, settingsInput, { ...options, browser, title: options.title ?? basename(inputPath) });
+    const paths = pagePaths(outPath, rendered.svgs.length);
     await mkdir(dirname(outPath), { recursive: true });
-    await writeFile(outPath, rendered.svg);
-    const verification = options.verify === false ? undefined : await verifyLetterSvg(browser, outPath, rendered.layout);
-    return { ...rendered, outPath, verification };
+    for (const [i, p] of paths.entries()) await writeFile(p, rendered.svgs[i]!);
+    const removed = await stalePages(outPath, paths);
+    for (const p of removed) await rm(p);
+    const verification = options.verify === false ? undefined : await verifyLetterPages(browser, paths, rendered);
+    return { ...rendered, paths, removed, verification };
   } finally {
     if (!options.browser) await browser.close();
   }

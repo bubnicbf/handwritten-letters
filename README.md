@@ -1,22 +1,26 @@
 # handwritten-letters
 code for creating handwritten looking letter
 
-## Letter layout (plain text → SVG)
+## Letter pages (plain text → print-sized SVG)
 
-Lays out a UTF-8 text file in the installed Olicana Rough face and writes an
-SVG with one `<text>` element per word, wrapped using the glyphs Chromium
-actually draws:
+Lays out a UTF-8 text file in the installed Olicana Rough face and writes
+US Letter pages (612pt × 792pt SVG). Line and page breaks come from the glyphs
+Chromium actually draws:
 
 ```sh
 npm install
 npm run setup:chromium        # once
-npm run letter -- specimen.txt                 # -> output/letters/specimen.svg
-npm run letter -- specimen.txt --width 4in --margin 0.75in --guides
+npm run letter -- specimen.txt            # -> output/letters/specimen.svg, or specimen-p01.svg, -p02.svg, …
+npm run letter -- specimen.txt --guides   # show the 0.85in margins
 ```
 
-Defaults: 6.5in content width, 1in margins, 18pt type, 36px line height.
-Newlines are hard breaks, and blank lines add paragraph spacing. See
-[docs/letter-layout.md](docs/letter-layout.md) for the full rules and options.
+Defaults: US Letter portrait, 0.85in margins, 17pt type on 25pt baselines, and
+12.5pt added per blank line. Newlines are hard breaks. Pages keep at least two
+lines of a paragraph on each side of a break where possible, and keep a
+sign-off with its signature. Long URLs wrap without inserting anything.
+Characters the face lacks are reported with their line and column. See
+[docs/letter-layout.md](docs/letter-layout.md) for the rules, options and
+diagnostics.
 
 ## Olicana Rough OpenType specimen
 

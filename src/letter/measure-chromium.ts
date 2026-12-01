@@ -1,36 +1,19 @@
 import { PNG } from "pngjs";
-import type { Browser, Page } from "playwright";
+import type { Browser, CDPSession, Page } from "playwright";
 import { openPage, waitForFonts } from "../render/browser.js";
-import { FontUnavailableError, verifyRenderedFace } from "../render/font-check.js";
-import type { InkBox, Measurer, RunMetrics, RunRequest } from "./layout.js";
-import type { LetterSettings } from "./settings.js";
+import { FontUnavailableError, isInstalledFace, type PlatformFontUsage } from "../render/font-check.js";
+import type { GraphemeFallback, InkBox, Measurer, RunMetrics, RunRequest } from "./layout.js";
+import { PX_PER_PT, type LetterSettings } from "./settings.js";
 import { LETTER_FAMILY, letterCss } from "./svg.js";
+import { graphemes } from "./text.js";
 
-/** Device pixels per CSS px when measuring ink (0.5px precision). */
+/** Device pixels per CSS px when measuring ink (0.375pt precision). */
 export const INK_SCALE = 2;
-const SHEET_WIDTH = 1600;
-const MAX_SHEET_HEIGHT = 2400;
+/** Measuring sheet size, in points (1 SVG user unit = 1pt, as on a page). */
+const SHEET_WIDTH = 1200;
+const MAX_SHEET_HEIGHT = 1800;
 /** Non-white threshold: any channel below this counts as ink. */
 const INK_THRESHOLD = 245;
-
-export class MissingGlyphError extends FontUnavailableError {
-  constructor(
-    face: LetterSettings["face"],
-    readonly words: { word: string; fonts: string[] }[],
-  ) {
-    super(
-      face,
-      `Some characters are missing from the face and fell back to other fonts: ` +
-        words
-          .slice(0, 6)
-          .map((w) => `“${w.word}” (${w.fonts.join(", ")})`)
-          .join("; ") +
-        (words.length > 6 ? `; and ${words.length - 6} more` : "") +
-        ".",
-    );
-    this.name = "MissingGlyphError";
-  }
-}
 
 interface Cell {
   x: number;
@@ -44,30 +27,40 @@ interface Cell {
 }
 
 /**
- * Measures runs in local Chromium with the letter stylesheet: advances from
- * the SVG text layout (getStartPositionOfChar), ink from pixels. Each run
- * is drawn alone, with its hidden context, in its own padded cell.
+ * Measures runs in local Chromium with the letter stylesheet inside an SVG
+ * whose user unit is one point, exactly like a page: advances from the SVG
+ * text layout (getStartPositionOfChar), ink from pixels. Each run is drawn
+ * alone, with its hidden context, in its own padded cell. Runs whose glyphs
+ * fall back to another font are examined grapheme by grapheme, in context.
  */
 export class ChromiumMeasurer implements Measurer {
   private constructor(
     private readonly page: Page,
+    private readonly cdp: CDPSession,
     private readonly settings: LetterSettings,
   ) {}
 
   static async open(browser: Browser, settings: LetterSettings): Promise<ChromiumMeasurer> {
-    const page = await openPage(browser, { width: SHEET_WIDTH, height: 400, scale: INK_SCALE });
+    const page = await openPage(browser, { width: SHEET_WIDTH * PX_PER_PT, height: 400, scale: INK_SCALE });
     await page.setContent(
       `<!DOCTYPE html><html><head><meta charset="utf-8"><style>html,body{margin:0;background:#fff}svg{display:block}</style></head>` +
-        `<body><svg id="sheet" xmlns="http://www.w3.org/2000/svg" width="${SHEET_WIDTH}" height="10"><style>${letterCss(settings)}</style><rect width="100%" height="100%" fill="#fff"/><g id="cells"></g></svg></body></html>`,
+        `<body><svg id="sheet" xmlns="http://www.w3.org/2000/svg" xml:space="preserve" width="${SHEET_WIDTH}pt" height="10pt" viewBox="0 0 ${SHEET_WIDTH} 10">` +
+        `<style>${letterCss(settings)}</style><rect width="100%" height="100%" fill="#fff"/><g id="cells"></g><g id="probes"></g></svg></body></html>`,
       { waitUntil: "load" },
     );
     await waitForFonts(page);
-    const status = await page.evaluate((family) => [...document.fonts].filter((f) => f.family.replace(/^["']|["']$/g, "") === family).map((f) => f.status), LETTER_FAMILY);
+    const status = await page.evaluate(
+      (family) => [...document.fonts].filter((f) => f.family.replace(/^["']|["']$/g, "") === family).map((f) => f.status),
+      LETTER_FAMILY,
+    );
     if (!status.includes("loaded")) {
       await page.context().close();
       throw new FontUnavailableError(settings.face, `CSS local() lookup failed (FontFace status: ${status.join(", ") || "none"}).`);
     }
-    return new ChromiumMeasurer(page, settings);
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("DOM.enable");
+    await cdp.send("CSS.enable");
+    return new ChromiumMeasurer(page, cdp, settings);
   }
 
   async close(): Promise<void> {
@@ -78,33 +71,39 @@ export class ChromiumMeasurer implements Measurer {
     const results: RunMetrics[] = [];
     let start = 0;
     while (start < runs.length) {
-      const { cells, count } = await this.layoutSheet(runs.slice(start));
-      await this.checkFonts(runs.slice(start, start + count));
+      const batch = runs.slice(start);
+      const { cells, count, height, width } = await this.layoutSheet(batch);
+      await this.page.setViewportSize({ width: Math.ceil(width * PX_PER_PT), height: Math.ceil(height * PX_PER_PT) });
+      const flagged = await this.fallbackRuns(count);
       const png = PNG.sync.read(await this.page.screenshot({ scale: "device", animations: "disabled" }));
-      for (let i = 0; i < count; i++) results.push(this.metricsFor(png, cells[i]!, runs[start + i]!));
+      for (let i = 0; i < count; i++) results.push(this.metricsFor(png, cells[i]!, batch[i]!));
+      for (const i of flagged) results[start + i]!.fallback = await this.graphemeFallback(batch[i]!);
       start += count;
     }
     return results;
   }
 
-  /** Place as many runs as fit on one sheet; returns their cells. */
-  private async layoutSheet(runs: readonly RunRequest[]): Promise<{ cells: Cell[]; count: number }> {
+  /** Place as many runs as fit on one sheet; returns their cells (in points). */
+  private async layoutSheet(runs: readonly RunRequest[]): Promise<{ cells: Cell[]; count: number; height: number; width: number }> {
     const fs = this.settings.fontSize;
     const pad = { x: Math.ceil(fs * 2.5), top: Math.ceil(fs * 2.25), bottom: Math.ceil(fs * 1.75) };
-    const result = await this.page.evaluate(
+    return this.page.evaluate(
       ({ runs, pad, sheetWidth, maxHeight }) => {
         const NS = "http://www.w3.org/2000/svg";
         const svg = document.getElementById("sheet") as unknown as SVGSVGElement;
         const g = document.getElementById("cells")!;
         g.replaceChildren();
+        document.getElementById("probes")!.replaceChildren();
         const cells: Cell[] = [];
         let x = 0;
         let y = 0;
+        let sheet = sheetWidth; // grows for a run wider than the sheet (a long token)
         const rowHeight = pad.top + pad.bottom;
-        for (const run of runs) {
+        for (let i = 0; i < runs.length; i++) {
+          const run = runs[i]!;
           const t = document.createElementNS(NS, "text") as SVGTextElement;
           t.setAttribute("class", "word");
-          t.setAttribute("data-label", run.text);
+          t.setAttribute("data-index", String(i));
           t.textContent = run.text;
           if (run.context !== null) {
             const c = document.createElementNS(NS, "tspan");
@@ -127,7 +126,7 @@ export class ChromiumMeasurer implements Measurer {
             advance = t.getComputedTextLength();
           }
           const width = Math.ceil(Math.max(advance, 0) + 2 * pad.x);
-          if (x + width > sheetWidth && x > 0) {
+          if (x + width > sheet && x > 0) {
             x = 0;
             y += rowHeight;
           }
@@ -140,40 +139,87 @@ export class ChromiumMeasurer implements Measurer {
           t.setAttribute("x", String(originX));
           t.setAttribute("y", String(baseline));
           cells.push({ x, y, width, height: rowHeight, originX, baseline, advance, gap });
-          x += width;
+          sheet = Math.max(sheet, x + width);
+          x += Math.max(width, 1);
         }
         const height = y + rowHeight;
-        svg.setAttribute("height", String(height));
-        return { cells, height };
+        svg.setAttribute("width", `${sheet}pt`);
+        svg.setAttribute("height", `${height}pt`);
+        svg.setAttribute("viewBox", `0 0 ${sheet} ${height}`);
+        return { cells, count: cells.length, height, width: sheet };
       },
       { runs: [...runs], pad, sheetWidth: SHEET_WIDTH, maxHeight: MAX_SHEET_HEIGHT },
     );
-    await this.page.setViewportSize({ width: SHEET_WIDTH, height: Math.ceil(result.height) });
-    return { cells: result.cells, count: result.cells.length };
   }
 
-  /** Every glyph must come from the installed face; name the words that fall back. */
-  private async checkFonts(runs: readonly RunRequest[]): Promise<void> {
-    try {
-      await verifyRenderedFace(this.page, this.settings.face, { family: LETTER_FAMILY, selector: "text.word", what: "letter text" });
-    } catch (err) {
-      if (err instanceof FontUnavailableError && err.report.length) {
-        const face = this.settings.face;
-        const bad = err.report
-          .filter((r) => r.fonts.some((f) => f.familyName !== face.fullName && f.postScriptName !== face.postScriptName))
-          .map((r) => ({
-            word: runs.find((x) => x.text === r.caseId)?.text ?? r.caseId,
-            fonts: r.fonts.filter((f) => f.postScriptName !== face.postScriptName && f.familyName !== face.fullName).map((f) => f.familyName),
-          }));
-        const unique = [...new Map(bad.map((b) => [b.word, b])).values()];
-        throw new MissingGlyphError(face, unique);
-      }
-      throw err;
+  private async fontsFor(selector: string): Promise<{ index: number; fonts: PlatformFontUsage[] }[]> {
+    const { root } = await this.cdp.send("DOM.getDocument", { depth: -1 });
+    const { nodeIds } = await this.cdp.send("DOM.querySelectorAll", { nodeId: root.nodeId, selector });
+    const out: { index: number; fonts: PlatformFontUsage[] }[] = [];
+    for (const nodeId of nodeIds) {
+      const { fonts } = await this.cdp.send("CSS.getPlatformFontsForNode", { nodeId });
+      const { attributes } = await this.cdp.send("DOM.getAttributes", { nodeId });
+      const at = attributes.indexOf("data-index");
+      out.push({ index: Number(attributes[at + 1]), fonts: fonts as PlatformFontUsage[] });
     }
+    return out;
+  }
+
+  /** Runs (by batch index) where any glyph, context included, came from another font. */
+  private async fallbackRuns(count: number): Promise<number[]> {
+    const face = this.settings.face;
+    return (await this.fontsFor("#cells text.word"))
+      .filter((r) => r.index < count && r.fonts.some((f) => !isInstalledFace(f, face)))
+      .map((r) => r.index);
+  }
+
+  /**
+   * Check each grapheme of a run on its own, but shaped in context: the rest
+   * of the run (and its hidden context) sits around it in hidden tspans, and
+   * only the grapheme's own tspan is asked which font drew it. Combining
+   * sequences that the face composes are therefore not flagged.
+   */
+  private async graphemeFallback(run: RunRequest): Promise<GraphemeFallback[]> {
+    const parts = graphemes(run.text);
+    await this.page.evaluate(
+      ({ run, parts }) => {
+        const NS = "http://www.w3.org/2000/svg";
+        const probes = document.getElementById("probes")!;
+        probes.replaceChildren();
+        parts.forEach((p, i) => {
+          const t = document.createElementNS(NS, "text");
+          t.setAttribute("class", "word");
+          t.setAttribute("x", "0");
+          t.setAttribute("y", "-100");
+          const before = document.createElementNS(NS, "tspan");
+          before.setAttribute("class", "ctx");
+          before.textContent = run.text.slice(0, p.index);
+          const me = document.createElementNS(NS, "tspan");
+          me.setAttribute("data-index", String(i));
+          me.textContent = p.text;
+          const after = document.createElementNS(NS, "tspan");
+          after.setAttribute("class", "ctx");
+          after.textContent = run.text.slice(p.index + p.text.length) + (run.context ?? "");
+          t.append(before, me, after);
+          probes.appendChild(t);
+        });
+        // Force text layout now, so DevTools reports the fonts actually used.
+        for (const t of probes.querySelectorAll("text")) (t as SVGTextElement).getComputedTextLength();
+      },
+      { run, parts },
+    );
+    const face = this.settings.face;
+    const out: GraphemeFallback[] = [];
+    for (const r of await this.fontsFor("#probes tspan[data-index]")) {
+      const bad = r.fonts.filter((f) => !isInstalledFace(f, face));
+      if (bad.length) out.push({ index: parts[r.index]!.index, text: parts[r.index]!.text, fonts: bad.map((f) => f.familyName) });
+    }
+    await this.page.evaluate(() => document.getElementById("probes")!.replaceChildren());
+    return out.sort((a, b) => a.index - b.index);
   }
 
   private metricsFor(png: PNG, cell: Cell, run: RunRequest): RunMetrics {
-    const s = INK_SCALE;
+    const s = INK_SCALE * PX_PER_PT; // device px per point
     const x0 = Math.round(cell.x * s);
     const y0 = Math.round(cell.y * s);
     const x1 = Math.min(png.width, Math.round((cell.x + cell.width) * s));

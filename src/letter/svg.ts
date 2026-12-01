@@ -1,6 +1,6 @@
 import { featureSettingsCss } from "../specimen/features.js";
-import type { LetterLayout } from "./layout.js";
-import type { LetterSettings } from "./settings.js";
+import type { Page } from "./paginate.js";
+import { contentBox, type LetterSettings } from "./settings.js";
 
 /** CSS family that only ever resolves to the installed face via local(). */
 export const LETTER_FAMILY = "Letter Olicana Rough";
@@ -21,6 +21,10 @@ const num = (n: number) => String(Math.round(n * 1000) / 1000);
 /**
  * The one stylesheet used for both measurement and the final SVG, so the font,
  * size, kerning and OpenType settings can never drift apart.
+ *
+ * Both documents map one SVG user unit to one point (width in pt, viewBox in
+ * points). Inside SVG, CSS px are user units, so `font-size: 17px` here is
+ * 17 user units = 17pt on paper.
  */
 export function letterCss(settings: LetterSettings): string {
   return [
@@ -32,43 +36,48 @@ export function letterCss(settings: LetterSettings): string {
   ].join("\n");
 }
 
-/** One word as an SVG text element: visible word plus hidden shaping context. */
+/** One run as an SVG text element: visible text plus hidden shaping context. */
 export function wordElement(text: string, context: string | null, x: number, y: number, extra = ""): string {
   const ctx = context === null ? "" : `<tspan class="ctx" aria-hidden="true">${escapeXml(context)}</tspan>`;
   return `<text class="word" x="${num(x)}" y="${num(y)}"${extra}>${escapeXml(text)}${ctx}</text>`;
 }
 
+/** Opening tag for a physical page: width/height in pt and a viewBox in points. */
+export function pageSvgOpen(settings: LetterSettings, extra = ""): string {
+  const { width, height } = settings.page;
+  return `<svg xmlns="http://www.w3.org/2000/svg" xml:space="preserve" width="${num(width)}pt" height="${num(height)}pt" viewBox="0 0 ${num(width)} ${num(height)}"${extra}>`;
+}
+
 export interface SvgOptions {
-  /** Draw the margins and content box as faint guides. */
+  /** Draw the content area (margins) as a faint dashed box. */
   guides?: boolean;
   title?: string;
 }
 
-export function renderLetterSvg(layout: LetterLayout, options: SvgOptions = {}): string {
-  const s = layout.settings;
-  const m = s.margins;
+export function renderPageSvg(page: Page, pageCount: number, settings: LetterSettings, options: SvgOptions = {}): string {
+  const box = contentBox(settings);
   const out: string[] = [];
   out.push(`<?xml version="1.0" encoding="UTF-8"?>`);
-  out.push(
-    `<svg xmlns="http://www.w3.org/2000/svg" xml:space="preserve" width="${num(layout.width)}" height="${num(layout.height)}" viewBox="0 0 ${num(layout.width)} ${num(layout.height)}">`,
-  );
-  if (options.title) out.push(`<title>${escapeXml(options.title)}</title>`);
-  out.push(`<style>\n${letterCss(s)}\n</style>`);
+  out.push(pageSvgOpen(settings, ` data-page="${page.number}" data-pages="${pageCount}"`));
+  const title = options.title ? `${options.title} — page ${page.number} of ${pageCount}` : `Page ${page.number} of ${pageCount}`;
+  out.push(`<title>${escapeXml(title)}</title>`);
+  out.push(`<style>\n${letterCss(settings)}\n</style>`);
   out.push(`<rect width="100%" height="100%" fill="#ffffff"/>`);
   if (options.guides) {
-    const r = m.left + s.contentWidth;
     out.push(
-      `<g class="guides" fill="none" stroke="#e0473f" stroke-width="0.5" stroke-dasharray="4 3" opacity="0.6">` +
-        `<line x1="${num(m.left)}" y1="0" x2="${num(m.left)}" y2="${num(layout.height)}"/>` +
-        `<line x1="${num(r)}" y1="0" x2="${num(r)}" y2="${num(layout.height)}"/>` +
-        `<line x1="0" y1="${num(m.top)}" x2="${num(layout.width)}" y2="${num(m.top)}"/>` +
-        `<line x1="0" y1="${num(layout.height - m.bottom)}" x2="${num(layout.width)}" y2="${num(layout.height - m.bottom)}"/>` +
-        `</g>`,
+      `<rect class="guides" x="${num(box.left)}" y="${num(box.top)}" width="${num(box.width)}" height="${num(box.height)}" ` +
+        `fill="none" stroke="#e0473f" stroke-width="0.4" stroke-dasharray="3 2" opacity="0.6"/>`,
     );
   }
-  for (const line of layout.lines) {
-    out.push(`<g class="line" data-line="${line.line}" data-source-line="${line.sourceLine}">`);
-    for (const w of line.words) out.push(wordElement(w.text, w.context, w.x, w.baseline));
+  for (const pl of page.lines) {
+    const l = pl.line;
+    out.push(
+      `<g class="line" data-paragraph="${pl.paragraph}" data-source-line="${l.sourceLine}"${l.continuation ? ` data-continuation="true"` : ""}>`,
+    );
+    for (const r of l.runs) {
+      const frag = r.fragment ? ` data-fragment="${r.fragment.part}/${r.fragment.parts}"` : "";
+      out.push(wordElement(r.text, r.context, r.x, pl.baseline, ` data-column="${r.column}"${frag}`));
+    }
     out.push(`</g>`);
   }
   out.push(`</svg>`);
